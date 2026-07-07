@@ -37,6 +37,15 @@ export POLL_INTERVAL_SECONDS="60"
 export NODE_SELECTOR="vlan=enabled"
 export APPLY_CHANGES="false"
 export CREATE_NAMESPACE_IF_MISSING="false"
+# Drain before shutdown (default true)
+export DRAIN_ENABLED="true"
+export DRAIN_TIMEOUT="120"
+# Exclude nodes by label (empty disables)
+export EXCLUDE_LABEL_KEY="lke-vlan-exclude"
+# Wait timeouts (seconds)
+export BOOT_WAIT_TIMEOUT="600"
+export LINODE_WAIT_TIMEOUT="300"
+export NOT_READY_WAIT_TIMEOUT="180"
 
 uv run pylinode-vlan-attacher
 ```
@@ -80,6 +89,12 @@ docker run --rm -it \
   -e NODE_SELECTOR="vlan=enabled" \
   -e APPLY_CHANGES="false" \
   -e CREATE_NAMESPACE_IF_MISSING="false" \
+  -e DRAIN_ENABLED="true" \
+  -e DRAIN_TIMEOUT="120" \
+  -e EXCLUDE_LABEL_KEY="lke-vlan-exclude" \
+  -e BOOT_WAIT_TIMEOUT="600" \
+  -e LINODE_WAIT_TIMEOUT="300" \
+  -e NOT_READY_WAIT_TIMEOUT="180" \
   -e KUBECONFIG="/kube/config" \
   -v "$HOME/.kube/config:/kube/config:ro" \
   pylinode-vlan-attacher:dev
@@ -104,6 +119,12 @@ docker run --rm -it \
   -e NODE_SELECTOR="vlan=enabled" \
   -e APPLY_CHANGES="false" \
   -e CREATE_NAMESPACE_IF_MISSING="false" \
+  -e DRAIN_ENABLED="true" \
+  -e DRAIN_TIMEOUT="120" \
+  -e EXCLUDE_LABEL_KEY="lke-vlan-exclude" \
+  -e BOOT_WAIT_TIMEOUT="600" \
+  -e LINODE_WAIT_TIMEOUT="300" \
+  -e NOT_READY_WAIT_TIMEOUT="180" \
   -e KUBECONFIG="/kube/config" \
   -v "$HOME/.kube/config:/kube/config:ro" \
   ghcr.io/ram-pi/pylinode-vlan-attacher:latest
@@ -157,7 +178,11 @@ Failed/Error pod objects are commonly created during node reboot cycles. They of
 - IP allocation is first-free host order within `VLAN_CIDR`.
 - The allocator excludes IPs already used on the target VLAN and all IPs from `EXCLUDED_IPS`.
 - `NODE_SELECTOR` is optional and filters target nodes by labels (`key=value,key2=value2`).
+- `EXCLUDE_LABEL_KEY` skips any node carrying that label with a non-empty value (empty string disables). Default empty for local dev.
+- `DRAIN_ENABLED=true` (default) evicts non-DaemonSet pods before shutdown; `DRAIN_TIMEOUT` bounds the wait.
 - Controller status label uses `lke-vlan-controller-status=pending_boot` during in-flight work (legacy `pending_reboot` is still recognized for recovery).
+- On each iteration the leader cleans up orphaned cordons (Ready nodes left cordoned by a crashed predecessor) and deletes `Failed` pods on cycled nodes.
+- Linode inventory is resolved via per-node server-side label filter (`Instance.label == name`); falls back to a full account scan only if the per-node lookup misses.
 - `APPLY_CHANGES=false` is the default and runs observe-only mode (safe for local testing).
 - Set `APPLY_CHANGES=true` only when mutation steps are implemented and validated.
 - Current implementation supports rolling VLAN attachment with leader election.

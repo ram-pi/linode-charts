@@ -133,7 +133,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/8f/c5/4249317962180d97e
 
 [[package]]
 name = "pylinode-vlan-attacher"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "kubernetes" },

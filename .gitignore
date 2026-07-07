@@ -42,3 +42,6 @@ pip-wheel-metadata/
 .coverage
 .coverage.*
 htmlcov/
+kubeconfigs
+TESTLIST.md
+outfile.jira

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ipaddress import ip_address, ip_network
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -51,6 +52,14 @@ class VLANAttacherController:
             pass
         config.load_kube_config()
 
+    def _touch_health(self) -> None:
+        """Write the health file used by liveness/readiness probes."""
+        try:
+            with open(self.cfg.health_file, "w") as fh:
+                fh.write("ok\n")
+        except OSError:
+            LOGGER.warning("could not write health file %s", self.cfg.health_file)
+
     def run(self) -> None:
         _ = ip_network(self.cfg.vlan_cidr, strict=False)
         LOGGER.info("starting controller pod=%s lease=%s", self.cfg.pod_name, self.cfg.lease_name)
@@ -58,6 +67,7 @@ class VLANAttacherController:
             LOGGER.warning("APPLY_CHANGES=false: running in observe-only mode (no Linode or node mutations)")
         last_mode = ""
         while not self.stop_event.is_set():
+            self._touch_health()
             try:
                 have_lease = self.lease.try_acquire_or_renew()
             except Exception:  # noqa: BLE001
@@ -118,6 +128,7 @@ class VLANAttacherController:
 
     def _leader_loop(self) -> None:
         while not self.stop_event.is_set():
+            self._touch_health()
             if not self.lease.try_acquire_or_renew():
                 LOGGER.info("lease lost, moving to standby mode")
                 return
@@ -129,7 +140,7 @@ class VLANAttacherController:
 
     def reconcile_once(self) -> None:
         nodes = self._k8s_nodes()
-        linodes = self.linode.list_lke_nodes()
+        linodes = self._resolve_linodes(nodes)
         vlan_nodes = self._vlan_linode_ids()
         used_ips = self._used_vlan_ips(vlan_nodes)
         used_ips.update(self.cfg.excluded_ips)
@@ -141,6 +152,8 @@ class VLANAttacherController:
             for excluded in self.cfg.excluded_ips:
                 if ip_address(excluded) not in cidr:
                     LOGGER.warning("excluded IP %s is outside VLAN_CIDR %s", excluded, self.cfg.vlan_cidr)
+
+        self._cleanup_orphaned_cordons()
 
         pending: list[dict[str, Any]] = []
         for node_name in nodes:
@@ -197,25 +210,179 @@ class VLANAttacherController:
             self._label_node(node_name, STATUS_LABEL, STATUS_PENDING_BOOT)
             self._cordon(node_name, True)
 
+            if self.cfg.drain_enabled:
+                self._drain_node(node_name, self.cfg.drain_timeout_seconds)
+
             payload = self._build_updated_config(config_data, ipam)
             LOGGER.info("node=%s using unified flow (shutdown -> update -> boot)", node_name)
             self.linode.shutdown(linode_id)
-            self._wait_linode_status(linode_id, "offline", timeout_seconds=300)
+            self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
             self.linode.config_update(linode_id, config_id, payload)
             self.linode.boot(linode_id)
 
-            self._wait_node_not_ready(node_name, timeout_seconds=180)
-            self._wait_node_ready(node_name, timeout_seconds=600)
+            self._wait_node_not_ready(node_name, timeout_seconds=self.cfg.not_ready_wait_timeout_seconds)
+            self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
+            self._cleanup_stale_pods(node_name)
 
             self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
             self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
             self._cordon(node_name, False)
             LOGGER.info("node=%s completed vlan attach", node_name)
 
+    def _resolve_linodes(self, node_names: list[str]) -> dict[str, dict[str, Any]]:
+        """Resolve Kubernetes node names to Linode records via per-node label filter.
+
+        Uses server-side filtering (one API call per node returning a single
+        result) instead of fetching the entire account inventory every cycle.
+        Falls back to the full account scan only if the per-node lookup fails.
+        """
+        result: dict[str, dict[str, Any]] = {}
+        for name in node_names:
+            try:
+                match = self.linode.find_lke_node_by_label(name)
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("per-node Linode lookup failed for node=%s, will fall back", name)
+                match = None
+            if match is not None:
+                result[name] = match
+        if len(result) < len(node_names):
+            missing = set(node_names) - set(result.keys())
+            LOGGER.info("falling back to full account scan for missing nodes=%s", missing)
+            all_nodes = self.linode.list_lke_nodes()
+            for ln in all_nodes:
+                if ln["label"] in missing:
+                    result[ln["label"]] = ln
+        return result
+
+    def _drain_node(self, node_name: str, timeout_seconds: int) -> None:
+        """Evict non-DaemonSet, non-mirror pods from a node before shutdown."""
+        LOGGER.info("draining node=%s (timeout=%ss)", node_name, timeout_seconds)
+        try:
+            pods = self.core.list_namespaced_pod(
+                "",
+                field_selector=f"spec.nodeName={node_name},status.phase!=Succeeded,status.phase!=Failed",
+            )
+        except ApiException:
+            LOGGER.exception("failed to list pods for drain on node=%s", node_name)
+            return
+
+        evicted = 0
+        for pod in pods.items:
+            if not pod.metadata or not pod.metadata.name:
+                continue
+            owner_refs = pod.metadata.owner_references or []
+            if any(ref.kind == "DaemonSet" for ref in owner_refs):
+                continue
+            annotations = pod.metadata.annotations or {}
+            if "kubernetes.io/config.mirror" in annotations:
+                continue
+            ns = pod.metadata.namespace or ""
+            name = pod.metadata.name
+            LOGGER.info("evicting pod=%s/%s on node=%s", ns, name, node_name)
+            try:
+                body = client.V1Eviction(
+                    metadata=client.V1ObjectMeta(name=name, namespace=ns),
+                )
+                self.core.create_namespaced_pod_eviction(name, ns, body)
+                evicted += 1
+            except ApiException as exc:
+                if exc.status == 404:
+                    continue
+                LOGGER.warning("eviction failed for pod=%s/%s: %s", ns, name, exc)
+
+        if evicted == 0:
+            LOGGER.info("no evictable pods on node=%s", node_name)
+            return
+
+        LOGGER.info("evicted %s pod(s) on node=%s, waiting for termination", evicted, node_name)
+        elapsed = 0
+        interval = 5
+        while elapsed < timeout_seconds:
+            if self.stop_event.is_set():
+                return
+            if not self.lease.try_acquire_or_renew():
+                LOGGER.warning("lost lease during drain on node=%s", node_name)
+                return
+            time.sleep(interval)
+            elapsed += interval
+            try:
+                remaining = self.core.list_namespaced_pod(
+                    "",
+                    field_selector=f"spec.nodeName={node_name},status.phase=Running",
+                )
+            except ApiException:
+                continue
+            still_running = [
+                p for p in remaining.items
+                if p.metadata
+                and not any(
+                    (ref.kind == "DaemonSet" for ref in (p.metadata.owner_references or []))
+                )
+            ]
+            if not still_running:
+                LOGGER.info("drain complete for node=%s (%ss)", node_name, elapsed)
+                return
+            LOGGER.info(
+                "%s non-DaemonSet pod(s) still running on node=%s (%ss elapsed)",
+                len(still_running),
+                node_name,
+                elapsed,
+            )
+        LOGGER.warning("drain timeout reached for node=%s, proceeding", node_name)
+
+    def _cleanup_stale_pods(self, node_name: str) -> None:
+        """Delete Failed pods left on a node after a boot cycle."""
+        try:
+            pods = self.core.list_namespaced_pod(
+                "",
+                field_selector=f"spec.nodeName={node_name},status.phase=Failed",
+            )
+        except ApiException:
+            return
+        deleted = 0
+        for pod in pods.items:
+            if not pod.metadata or not pod.metadata.name:
+                continue
+            ns = pod.metadata.namespace or ""
+            name = pod.metadata.name
+            try:
+                self.core.delete_namespaced_pod(name, ns)
+                deleted += 1
+            except ApiException as exc:
+                if exc.status == 404:
+                    continue
+                LOGGER.warning("failed to delete stale pod=%s/%s: %s", ns, name, exc)
+        if deleted:
+            LOGGER.info("cleaned up %s stale pod(s) on node=%s", deleted, node_name)
+
+    def _cleanup_orphaned_cordons(self) -> None:
+        """Uncordon Ready nodes left cordoned by a crashed previous leader.
+
+        Only uncordons nodes that are Ready so an in-progress shutdown/boot
+        sequence is not disturbed.
+        """
+        try:
+            data = self.core.list_node()
+        except ApiException:
+            return
+        for node in data.items:
+            if not node.metadata or not node.metadata.name:
+                continue
+            if not getattr(node.spec, "unschedulable", False):
+                continue
+            conditions = node.status.conditions or []
+            ready = next((c for c in conditions if c.type == "Ready"), None)
+            if ready is None or ready.status != "True":
+                continue
+            node_name = node.metadata.name
+            LOGGER.info("cleaning up orphaned cordon on node=%s", node_name)
+            self._cordon(node_name, False)
+            self._label_node(node_name, STATUS_LABEL, "cordon_cleaned")
+
     def _recover_in_progress_node(
         self,
         nodes: list[str],
-        linodes: list[dict[str, Any]],
+        linodes: dict[str, dict[str, Any]],
         cidr: Any,
         used_ips: set[str],
         prefix: int,
@@ -236,7 +403,7 @@ class VLANAttacherController:
 
             if self._has_vlan(config_data, self.cfg.vlan_name):
                 LOGGER.info("recovery mode: vlan already present for node=%s, waiting for Ready", node_name)
-                self._wait_node_ready(node_name, timeout_seconds=600)
+                self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
                 ipam = self._extract_vlan_ipam(config_data)
                 if ipam:
                     self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
@@ -258,21 +425,24 @@ class VLANAttacherController:
                     linode_id,
                     linode_status,
                 )
-                self._wait_node_ready(node_name, timeout_seconds=300)
+                self._wait_node_ready(node_name, timeout_seconds=self.cfg.linode_wait_timeout_seconds)
                 return True
 
             LOGGER.info("recovery mode: resuming attach for node=%s ipam=%s", node_name, ipam)
             self._cordon(node_name, True)
+            if self.cfg.drain_enabled:
+                self._drain_node(node_name, self.cfg.drain_timeout_seconds)
             payload = self._build_updated_config(config_data, ipam)
             if linode_status == "shutting_down":
-                self._wait_linode_status(linode_id, "offline", timeout_seconds=300)
+                self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
             elif linode_status != "offline":
                 self.linode.shutdown(linode_id)
-                self._wait_linode_status(linode_id, "offline", timeout_seconds=300)
+                self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
             self.linode.config_update(linode_id, config_id, payload)
             self.linode.boot(linode_id)
-            self._wait_node_not_ready(node_name, timeout_seconds=180)
-            self._wait_node_ready(node_name, timeout_seconds=600)
+            self._wait_node_not_ready(node_name, timeout_seconds=self.cfg.not_ready_wait_timeout_seconds)
+            self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
+            self._cleanup_stale_pods(node_name)
             self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
             self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
             self._cordon(node_name, False)
@@ -296,11 +466,13 @@ class VLANAttacherController:
         )
         self._label_node(target_node_name, STATUS_LABEL, STATUS_PENDING_BOOT)
         self._cordon(target_node_name, True)
+        if self.cfg.drain_enabled:
+            self._drain_node(target_node_name, self.cfg.drain_timeout_seconds)
         self._delete_self_pod()
         return True
 
-    def _build_candidate(self, node_name: str, linodes: list[dict[str, Any]]) -> dict[str, Any] | None:
-        match = next((l for l in linodes if l["label"] == node_name), None)
+    def _build_candidate(self, node_name: str, linodes: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        match = linodes.get(node_name)
         if not match:
             LOGGER.warning("no Linode found for node=%s", node_name)
             return None
@@ -352,6 +524,15 @@ class VLANAttacherController:
             if not item.metadata or not item.metadata.name:
                 continue
             labels = item.metadata.labels or {}
+            if self.cfg.exclude_label_key:
+                if labels.get(self.cfg.exclude_label_key):
+                    LOGGER.info(
+                        "node=%s excluded (%s=%s) -- skipping",
+                        item.metadata.name,
+                        self.cfg.exclude_label_key,
+                        labels[self.cfg.exclude_label_key],
+                    )
+                    continue
             if self.cfg.node_selector and not self._labels_match_selector(labels):
                 continue
             selected.append(item.metadata.name)

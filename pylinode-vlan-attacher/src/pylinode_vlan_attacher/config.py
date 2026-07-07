@@ -39,10 +39,16 @@ class Config:
     renew_interval_seconds: int
     poll_interval_seconds: int
     drain_enabled: bool
+    drain_timeout_seconds: int
     apply_changes: bool
     create_namespace_if_missing: bool
     node_selector: dict[str, str]
     excluded_ips: list[str]
+    exclude_label_key: str
+    boot_wait_timeout_seconds: int
+    linode_wait_timeout_seconds: int
+    not_ready_wait_timeout_seconds: int
+    health_file: str
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -59,10 +65,16 @@ class Config:
             renew_interval_seconds=int(os.getenv("RENEW_INTERVAL_SECONDS", "10")),
             poll_interval_seconds=int(os.getenv("POLL_INTERVAL_SECONDS", "60")),
             drain_enabled=_as_bool(os.getenv("DRAIN_ENABLED", "true"), True),
+            drain_timeout_seconds=int(os.getenv("DRAIN_TIMEOUT", "120")),
             apply_changes=_as_bool(os.getenv("APPLY_CHANGES", "false"), False),
             create_namespace_if_missing=_as_bool(os.getenv("CREATE_NAMESPACE_IF_MISSING", "false"), False),
             node_selector=_as_str_dict(os.getenv("NODE_SELECTOR", "")),
             excluded_ips=_as_str_list(os.getenv("EXCLUDED_IPS", "")),
+            exclude_label_key=os.getenv("EXCLUDE_LABEL_KEY", "").strip(),
+            boot_wait_timeout_seconds=int(os.getenv("BOOT_WAIT_TIMEOUT", "600")),
+            linode_wait_timeout_seconds=int(os.getenv("LINODE_WAIT_TIMEOUT", "300")),
+            not_ready_wait_timeout_seconds=int(os.getenv("NOT_READY_WAIT_TIMEOUT", "180")),
+            health_file=os.getenv("HEALTH_FILE", "/tmp/healthy").strip(),
         )
 
 
