@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from linode_api4 import LinodeClient
+from linode_api4 import Instance, LinodeClient
 
 
 @dataclass
@@ -20,6 +20,18 @@ class LinodeAPI:
         for inst in self.client.linode.instances():
             nodes.append({"id": inst.id, "label": inst.label, "status": getattr(inst, "status", "")})
         return nodes
+
+    def find_lke_node_by_label(self, label: str) -> dict[str, Any] | None:
+        """Return the single Linode matching ``label`` via server-side filter.
+
+        Avoids fetching the entire account inventory when only one node's ID
+        is needed.  Returns None when no Linode carries the given label.
+        """
+        instances = list(self.client.linode.instances(Instance.label == label))
+        if not instances:
+            return None
+        inst = instances[0]
+        return {"id": inst.id, "label": inst.label, "status": getattr(inst, "status", "")}
 
     def list_vlans(self) -> list[dict[str, Any]]:
         networking = getattr(self.client, "networking", None)

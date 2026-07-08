@@ -23,13 +23,30 @@ namespace:
   # Set to false if you manage namespaces externally (e.g. via GitOps).
   create: true
 
+boot:
+  # -- Seconds to wait for a node to become Ready after boot before timing out.
+  waitTimeoutSeconds: 600
+  drain:
+    # -- Evict non-DaemonSet pods from a node before shutdown.
+    # Graceful drain prevents pods from being hard-killed and reduces stale
+    # Error/Unknown pods after boot.
+    enabled: true
+    # -- Seconds to wait for pod evictions to complete before proceeding.
+    timeoutSeconds: 120
+
+exclusion:
+  # -- Label key used to exclude nodes from VLAN assignment and reboots.
+  # Any node carrying this label (with any non-empty value) is silently skipped.
+  # Set to "" to disable the exclusion feature entirely.
+  labelKey: "lke-vlan-exclude"
+
 deployment:
   # Number of controller replicas. Only one pod runs the reconciliation loop
   # at a time; extra replicas are hot standbys.
   replicas: 2
   image:
     repository: ghcr.io/ram-pi/pylinode-vlan-attacher
-    tag: "0.1.0"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   resources:
     requests:

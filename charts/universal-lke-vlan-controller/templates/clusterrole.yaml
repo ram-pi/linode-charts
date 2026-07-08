@@ -17,9 +17,14 @@ rules:
     resources: ["leases"]
     verbs: ["get", "create", "update"]
 
+{{- if .Values.controller.applyChanges }}
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["delete"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+{{- end }}
 
 {{- if .Values.controller.createNamespaceIfMissing }}
   - apiGroups: [""]
