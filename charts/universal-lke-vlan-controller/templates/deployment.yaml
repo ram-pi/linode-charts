@@ -17,10 +17,16 @@ spec:
     metadata:
       labels:
         {{- include "lke-vlan-controller-python.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ toJson .Values | sha256sum }}
     spec:
       serviceAccountName: {{ include "lke-vlan-controller-python.serviceAccountName" . }}
       priorityClassName: system-cluster-critical
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
       {{- with .Values.deployment.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -80,5 +86,30 @@ spec:
               value: {{ .Values.controller.applyChanges | quote }}
             - name: CREATE_NAMESPACE_IF_MISSING
               value: {{ .Values.controller.createNamespaceIfMissing | quote }}
+            - name: DRAIN_ENABLED
+              value: {{ .Values.boot.drain.enabled | quote }}
+            - name: DRAIN_TIMEOUT
+              value: {{ .Values.boot.drain.timeoutSeconds | quote }}
+            - name: EXCLUDE_LABEL_KEY
+              value: {{ .Values.exclusion.labelKey | quote }}
+            - name: BOOT_WAIT_TIMEOUT
+              value: {{ .Values.boot.waitTimeoutSeconds | quote }}
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - find /tmp/healthy -mmin -5 2>/dev/null | grep -q .
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/healthy
+            initialDelaySeconds: 30
+            periodSeconds: 10
           resources:
             {{- toYaml .Values.deployment.resources | nindent 12 }}
