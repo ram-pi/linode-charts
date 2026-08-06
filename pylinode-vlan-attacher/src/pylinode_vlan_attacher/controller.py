@@ -605,6 +605,7 @@ class VLANAttacherController:
                 raise RuntimeError("Shutdown requested while waiting for node readiness")
             if not self.lease.try_acquire_or_renew():
                 raise RuntimeError("Lost leader lease while waiting for node readiness")
+            self._touch_health()
             if self._is_node_ready(node_name):
                 LOGGER.info("node=%s is Ready", node_name)
                 return
@@ -620,6 +621,7 @@ class VLANAttacherController:
                 raise RuntimeError("Shutdown requested while waiting for node NotReady")
             if not self.lease.try_acquire_or_renew():
                 raise RuntimeError("Lost leader lease while waiting for node NotReady")
+            self._touch_health()
             if not self._is_node_ready(node_name):
                 LOGGER.info("node=%s is NotReady", node_name)
                 return
@@ -635,6 +637,7 @@ class VLANAttacherController:
                 raise RuntimeError("Shutdown requested while waiting for Linode status")
             if not self.lease.try_acquire_or_renew():
                 raise RuntimeError("Lost leader lease while waiting for Linode status")
+            self._touch_health()
             status = self.linode.status(linode_id)
             if status == desired_status:
                 return
@@ -648,6 +651,10 @@ class VLANAttacherController:
             if not node.metadata or not node.metadata.name:
                 continue
             if node.metadata.name == excluding:
+                continue
+            # Nodes being actively cycled are expected to be degraded — skip them.
+            status = (node.metadata.labels or {}).get(STATUS_LABEL, "")
+            if status in {STATUS_PENDING_BOOT, STATUS_PENDING_REBOOT}:
                 continue
             if getattr(node.spec, "unschedulable", False):
                 return False
