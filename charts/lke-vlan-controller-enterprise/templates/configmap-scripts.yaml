@@ -258,6 +258,7 @@ data:
       echo "INFO: waiting for Linode $linode_id to power off (timeout ${timeout}s)"
       while [ "$elapsed" -lt "$timeout" ]; do
         sleep "$interval"
+        touch /tmp/healthy
         renew_lease
         elapsed=$((elapsed + interval))
         status=$(linode-cli linodes view "$linode_id" --json 2>/dev/null \
@@ -279,6 +280,7 @@ data:
       echo "INFO: waiting for node $node_name to go NotReady (timeout ${timeout}s)"
       while [ "$elapsed" -lt "$timeout" ]; do
         sleep "$interval"
+        touch /tmp/healthy
         renew_lease
         elapsed=$((elapsed + interval))
         status=$(curl -s \
@@ -303,6 +305,7 @@ data:
       echo "INFO: waiting for node $node_name to become Ready (timeout ${timeout}s)"
       while [ "$elapsed" -lt "$timeout" ]; do
         sleep "$interval"
+        touch /tmp/healthy
         renew_lease
         elapsed=$((elapsed + interval))
         status=$(curl -s \
@@ -321,12 +324,19 @@ data:
     }
 
     # ── Helper: true if all nodes are Ready AND schedulable ───────────────────
+    # Nodes labeled pending_reboot are intentionally degraded — exclude them.
     cluster_all_ready() {
       local out
       out=$(mktemp /tmp/nodes_ready.XXXXXX)
       k8s_get "/api/v1/nodes" "$out" || return 1
       local bad
-      bad=$(jq -r '.items[] | select((.status.conditions[] | select(.type=="Ready") | .status != "True") or .spec.unschedulable == true) | .metadata.name' "$out")
+      bad=$(jq -r '.items[] | select(
+        (.metadata.labels["lke-vlan-controller-status"] // "") != "pending_reboot"
+        and (
+          (.status.conditions[] | select(.type=="Ready") | .status != "True")
+          or .spec.unschedulable == true
+        )
+      ) | .metadata.name' "$out")
       rm -f "$out"
       if [ -n "$bad" ]; then
         echo "INFO: cluster not fully ready (degraded nodes: $(echo "$bad" | tr '\n' ' '))"
@@ -599,11 +609,15 @@ data:
           LINODE_STATUS=$(linode-cli linodes view "$LINODE_ID" --json 2>/dev/null \
             | jq -r '.[0].status' || true)
 
+          # Read the target node's own K8s readiness from the cached snapshot.
+          NODE_K8S_READY=$(jq -r --arg n "$NODE_NAME" \
+            '.items[] | select(.metadata.name==$n) | .status.conditions[] | select(.type=="Ready") | .status' \
+            /tmp/nodes.json 2>/dev/null || true)
+
           # Safety: ensure cluster is healthy before shutting down a node.
-          # Exception: If the Linode is already offline (e.g. controller crashed
-          # during a previous update), we MUST proceed to configure and boot it
-          # to restore the cluster.
-          if [ "$LINODE_STATUS" != "offline" ]; then
+          # Bypass if: (a) Linode is already offline, or (b) target node is itself
+          # NotReady — taking a down node offline can only improve cluster health.
+          if [ "$LINODE_STATUS" != "offline" ] && [ "$NODE_K8S_READY" = "True" ]; then
             if ! cluster_all_ready; then
               echo "WARN: cluster has NotReady or Cordoned nodes -- skipping $NODE_NAME this iteration"
               continue
@@ -688,7 +702,11 @@ data:
           echo "INFO: booting Linode $LINODE_ID (node $NODE_NAME)"
           linode-cli linodes boot "$LINODE_ID" >/dev/null
           wait_node_not_ready "$NODE_NAME"
-          wait_node_ready "$NODE_NAME"
+          if ! wait_node_ready "$NODE_NAME"; then
+            echo "WARN: node $NODE_NAME did not become Ready in time -- will retry next iteration"
+            uncordon_node "$NODE_NAME"
+            continue
+          fi
           cleanup_stale_pods "$NODE_NAME"
 
           label_node "$NODE_NAME" "vlan-ip" "$VLAN_IP_LABEL"
@@ -755,7 +773,11 @@ data:
             fi
 
             linode-cli linodes boot "$LINODE_ID" >/dev/null
-            wait_node_ready "$NODE_NAME"
+            if ! wait_node_ready "$NODE_NAME"; then
+              echo "WARN: node $NODE_NAME did not become Ready in time -- will retry next iteration"
+              uncordon_node "$NODE_NAME"
+              continue
+            fi
             cleanup_stale_pods "$NODE_NAME"
 
             label_node "$NODE_NAME" "vlan-ip" "$VLAN_IP_LABEL"
@@ -791,7 +813,11 @@ data:
 
           linode-cli linodes boot "$LINODE_ID" >/dev/null
           wait_node_not_ready "$NODE_NAME"
-          wait_node_ready "$NODE_NAME"
+          if ! wait_node_ready "$NODE_NAME"; then
+            echo "WARN: node $NODE_NAME did not become Ready in time -- will retry next iteration"
+            uncordon_node "$NODE_NAME"
+            continue
+          fi
           cleanup_stale_pods "$NODE_NAME"
 
           label_node "$NODE_NAME" "vlan-ip" "$VLAN_IP_LABEL"
