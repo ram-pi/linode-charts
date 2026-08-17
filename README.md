@@ -22,7 +22,7 @@ All charts are published to GitHub Container Registry. You can install them dire
 ### lke-firewall-updater
 ```bash
 helm upgrade --install lke-fw-updater oci://ghcr.io/ram-pi/lke-firewall-updater \
-	--version 0.2.1 \
+  --version 0.3.0 \
 	--namespace lke-firewall-updater \
 	--create-namespace \
 	--set-json 'providers.linode.firewall.ids=[12345]' \
@@ -32,21 +32,21 @@ helm upgrade --install lke-fw-updater oci://ghcr.io/ram-pi/lke-firewall-updater 
 ### lke-vlan-controller
 ```bash
 helm upgrade --install lke-vlan-controller oci://ghcr.io/ram-pi/lke-vlan-controller \
-  --version 0.3.1 --namespace lke-vlan-controller --create-namespace \
+  --version 0.3.2 --namespace lke-vlan-controller --create-namespace \
   --set vlan.name=my-vlan --set vlan.cidr=172.20.200.0/24 --set linodeToken=<TOKEN>
 ```
 
 ### lke-vlan-controller-enterprise
 ```bash
 helm upgrade --install lke-vlan-controller-enterprise oci://ghcr.io/ram-pi/lke-vlan-controller-enterprise \
-  --version 0.2.3 --namespace lke-vlan-controller --create-namespace \
+  --version 0.2.5 --namespace lke-vlan-controller --create-namespace \
   --set vlan.name=my-vlan --set vlan.cidr=172.20.200.0/24 --set linodeToken=<TOKEN>
 ```
 
 ### universal-lke-vlan-controller
 ```bash
 helm upgrade --install universal-lke-vlan-controller oci://ghcr.io/ram-pi/universal-lke-vlan-controller \
-  --version 0.1.1 --namespace lke-vlan-controller --create-namespace \
+  --version 0.2.1 --namespace lke-vlan-controller --create-namespace \
   --set vlan.name=my-vlan --set vlan.cidr=172.16.1.0/24 \
   --set 'vlan.excludedIPs={172.16.1.1,172.16.1.2}' \
   --set 'controller.nodeSelector.vlan=enabled' \
@@ -65,7 +65,7 @@ helm upgrade --install linode-vlan-topology-exporter oci://ghcr.io/ram-pi/linode
 ### lke-route-injector
 ```bash
 helm upgrade --install lke-route-injector oci://ghcr.io/ram-pi/lke-route-injector \
-  --version 0.2.0 --namespace lke-route-injector --create-namespace \
+  --version 0.3.0 --namespace lke-route-injector --create-namespace \
   --set 'routes[0].network=0.0.0.0/0' --set 'routes[0].gateway=172.20.200.1' \
   --set 'deployment.nodeSelector.lke-vlan-controller-status=completed'
 ```
