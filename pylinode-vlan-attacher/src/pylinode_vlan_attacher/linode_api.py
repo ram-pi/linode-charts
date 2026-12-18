@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from linode_api4 import Instance, LinodeClient
+from linode_api4.errors import ApiError
+
+
+BETA_BASE_URL = "https://api.linode.com/v4beta"
 
 
 @dataclass
@@ -14,6 +18,9 @@ class LinodeAPI:
 
     def __post_init__(self) -> None:
         self.client = LinodeClient(self.token)
+        # Linode Interfaces are exposed on the beta API.  Keep a second client
+        # so the stable endpoints used for configs/power continue to work.
+        self.beta_client = LinodeClient(self.token, base_url=BETA_BASE_URL)
 
     def list_lke_nodes(self) -> list[dict[str, Any]]:
         nodes: list[dict[str, Any]] = []
@@ -59,6 +66,25 @@ class LinodeAPI:
 
     def config_update(self, linode_id: int, config_id: int, payload: dict[str, Any]) -> None:
         self.client.put(f"/linode/instances/{linode_id}/configs/{config_id}", data=payload)
+
+    def interfaces_list(self, linode_id: int) -> list[dict[str, Any]]:
+        """Return the Linode Interfaces for a Linode (empty for legacy nodes)."""
+        try:
+            data = self.beta_client.get(f"/linode/instances/{linode_id}/interfaces")
+        except ApiError as exc:
+            if exc.status == 404:
+                return []
+            raise
+        if isinstance(data, dict):
+            data = data.get("interfaces", [])
+        return data if isinstance(data, list) else []
+
+    def interface_create_vlan(self, linode_id: int, vlan_label: str, ipam_address: str) -> None:
+        """Attach a VLAN interface to a powered-off Linode using Linode Interfaces."""
+        self.beta_client.post(
+            f"/linode/instances/{linode_id}/interfaces",
+            data={"vlan": {"vlan_label": vlan_label, "ipam_address": ipam_address}},
+        )
 
     def shutdown(self, linode_id: int) -> None:
         self.client.post(f"/linode/instances/{linode_id}/shutdown")

@@ -48,12 +48,13 @@ class Config:
     boot_wait_timeout_seconds: int
     linode_wait_timeout_seconds: int
     not_ready_wait_timeout_seconds: int
+    attach_retry_seconds: int
     health_file: str
 
     @classmethod
     def from_env(cls) -> "Config":
         default_pod_name = f"local-dev-{os.getpid()}"
-        return cls(
+        cfg = cls(
             linode_token=_required("LINODE_TOKEN"),
             vlan_name=_required("VLAN_NAME"),
             vlan_cidr=_required("VLAN_CIDR"),
@@ -74,8 +75,17 @@ class Config:
             boot_wait_timeout_seconds=int(os.getenv("BOOT_WAIT_TIMEOUT", "600")),
             linode_wait_timeout_seconds=int(os.getenv("LINODE_WAIT_TIMEOUT", "300")),
             not_ready_wait_timeout_seconds=int(os.getenv("NOT_READY_WAIT_TIMEOUT", "180")),
+            attach_retry_seconds=int(os.getenv("ATTACH_RETRY_SECONDS", "300")),
             health_file=os.getenv("HEALTH_FILE", "/tmp/healthy").strip(),
         )
+        if cfg.renew_interval_seconds >= cfg.lease_duration_seconds:
+            raise ValueError(
+                "RENEW_INTERVAL_SECONDS must be lower than LEASE_DURATION_SECONDS "
+                f"(got {cfg.renew_interval_seconds} >= {cfg.lease_duration_seconds})"
+            )
+        if cfg.poll_interval_seconds < 1:
+            raise ValueError("POLL_INTERVAL_SECONDS must be at least 1")
+        return cfg
 
 
 def _as_str_dict(value: str) -> dict[str, str]:

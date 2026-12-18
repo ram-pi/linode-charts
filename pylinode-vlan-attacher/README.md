@@ -1,6 +1,19 @@
 # pylinode-vlan-attacher
 
-Python controller prototype for `lke-vlan-controller-enterprise` logic using Kubernetes API + Linode API (`linode_api4`).
+Python controller for the `universal-lke-vlan-controller` chart using the Kubernetes API + Linode API (`linode_api4`).
+
+It supports both LKE Enterprise network-interface models:
+
+- **Configuration profile** (Kubernetes <=1.34): interfaces live in
+  `/v4/linode/instances/{id}/configs`; the controller uses `config-update`.
+- **Linode Interfaces** (Kubernetes >=1.35): the config profile has
+  `interfaces: null` and the real interfaces live at
+  `/v4beta/linode/instances/{id}/interfaces`; the controller creates the VLAN
+  interface with `POST` while the Linode is powered off.
+
+The model is detected per node. VLAN IP tracking reads both sources so mixed
+clusters cannot allocate a duplicate address, and a failed attach after
+shutdown always restores power to the Linode.
 
 It supports active/standby operation with a Kubernetes `Lease`:
 - leader acquires/renews `LEASE_NAME` and runs reconcile loop
@@ -46,6 +59,8 @@ export EXCLUDE_LABEL_KEY="lke-vlan-exclude"
 export BOOT_WAIT_TIMEOUT="600"
 export LINODE_WAIT_TIMEOUT="300"
 export NOT_READY_WAIT_TIMEOUT="180"
+# Cooldown after a failed attach before retrying (default 300)
+export ATTACH_RETRY_SECONDS="300"
 
 uv run pylinode-vlan-attacher
 ```
@@ -95,6 +110,7 @@ docker run --rm -it \
   -e BOOT_WAIT_TIMEOUT="600" \
   -e LINODE_WAIT_TIMEOUT="300" \
   -e NOT_READY_WAIT_TIMEOUT="180" \
+  -e ATTACH_RETRY_SECONDS="300" \
   -e KUBECONFIG="/kube/config" \
   -v "$HOME/.kube/config:/kube/config:ro" \
   pylinode-vlan-attacher:dev
@@ -125,6 +141,7 @@ docker run --rm -it \
   -e BOOT_WAIT_TIMEOUT="600" \
   -e LINODE_WAIT_TIMEOUT="300" \
   -e NOT_READY_WAIT_TIMEOUT="180" \
+  -e ATTACH_RETRY_SECONDS="300" \
   -e KUBECONFIG="/kube/config" \
   -v "$HOME/.kube/config:/kube/config:ro" \
   ghcr.io/ram-pi/pylinode-vlan-attacher:latest
@@ -149,7 +166,8 @@ uv run pylinode-vlan-attacher
 3. Watch the logs. The controller processes one node at a time:
 - cordon node
 - shutdown Linode
-- config-update with VLAN interface
+- attach the VLAN using the node's interface model (`config-update` on <=1.34,
+  `POST /v4beta/linode/instances/{id}/interfaces` on >=1.35)
 - boot Linode
 - wait for Kubernetes node `Ready=True`
 - label node and uncordon

@@ -15,6 +15,14 @@ from kubernetes.client.exceptions import ApiException
 from .config import Config
 from .lease import LeaseManager
 from .linode_api import LinodeAPI
+from .network import (
+    MODE_LINODE_INTERFACE,
+    build_updated_config,
+    collect_vlan_ipam,
+    detect_interface_mode,
+    extract_vlan_ipam,
+    has_vlan,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -22,6 +30,8 @@ STATUS_LABEL = "lke-vlan-controller-status"
 STATUS_PENDING_BOOT = "pending_boot"
 STATUS_PENDING_REBOOT = "pending_reboot"
 STATUS_COMPLETED = "completed"
+STATUS_ATTACH_FAILED = "attach_failed"
+RETRY_ANNOTATION = "lke-vlan-controller-retry-at"
 
 
 class VLANAttacherController:
@@ -136,7 +146,29 @@ class VLANAttacherController:
                 self.reconcile_once()
             except Exception:  # noqa: BLE001
                 LOGGER.exception("reconcile iteration failed")
-            self._sleep_with_stop(self.cfg.poll_interval_seconds)
+            if not self._sleep_renewing(self.cfg.poll_interval_seconds):
+                LOGGER.info("lease lost while idle, moving to standby mode")
+                return
+
+    def _sleep_renewing(self, total_seconds: int) -> bool:
+        """Sleep while renewing the Lease at the configured interval.
+
+        Renewing only once per poll is unsafe when ``pollIntervalSeconds`` is
+        longer than the Lease duration: the standby takes over while the old
+        leader is still reconciling.  Returns False when the Lease was lost.
+        """
+        elapsed = 0
+        step_size = max(1, self.cfg.renew_interval_seconds)
+        while elapsed < total_seconds:
+            if self.stop_event.is_set():
+                return True
+            step = min(step_size, total_seconds - elapsed)
+            if self.stop_event.wait(step):
+                return True
+            elapsed += step
+            if not self.lease.try_acquire_or_renew():
+                return False
+        return True
 
     def reconcile_once(self) -> None:
         nodes = self._k8s_nodes()
@@ -157,11 +189,43 @@ class VLANAttacherController:
 
         pending: list[dict[str, Any]] = []
         for node_name in nodes:
+            if not self.lease.try_acquire_or_renew():
+                LOGGER.info("lease lost during node scan")
+                return
             candidate = self._build_candidate(node_name, linodes)
             if candidate is None:
                 continue
-            if not self._has_vlan(candidate["config"], self.cfg.vlan_name):
-                pending.append(candidate)
+            vlan_present = has_vlan(
+                candidate["mode"],
+                candidate["config"],
+                candidate["interfaces"],
+                self.cfg.vlan_name,
+            )
+            if vlan_present:
+                # Repair a missing completion label (e.g. a previous leader
+                # crashed after boot but before labelling).  Safe only for
+                # Linode-Interfaces nodes: the interface requires a power cycle,
+                # so a Ready node has already activated it.
+                if (
+                    self.cfg.apply_changes
+                    and candidate["mode"] == MODE_LINODE_INTERFACE
+                    and not self._node_label_value(node_name, "vlan-ip")
+                    and self._is_node_ready(node_name)
+                ):
+                    ipam = self._extract_vlan_ipam(candidate)
+                    if ipam:
+                        LOGGER.info("node=%s has VLAN %s; repairing vlan-ip label", node_name, ipam)
+                        self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
+                        self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
+                        try:
+                            self._annotate_node(node_name, RETRY_ANNOTATION, None)
+                        except Exception:  # noqa: BLE001
+                            LOGGER.warning("failed to clear retry annotation on node=%s", node_name)
+                continue
+            if self._attach_retry_blocked(node_name):
+                LOGGER.info("node=%s attach_failed; retry cooldown active -- skipping", node_name)
+                continue
+            pending.append(candidate)
 
         LOGGER.info(
             "reconcile complete: nodes=%s vlan_known_linode_ids=%s pending_vlan_attach=%s apply_changes=%s",
@@ -171,16 +235,22 @@ class VLANAttacherController:
             self.cfg.apply_changes,
         )
 
+        if not self.cfg.apply_changes:
+            if pending:
+                sample = ", ".join(f"{p['node']}:{p['linode_id']}" for p in pending[:3])
+                LOGGER.info("observe-only pending sample: %s", sample)
+            else:
+                LOGGER.info("no pending nodes require VLAN attachment")
+            return
+
+        # Recovery must run even when every node already has the VLAN: a
+        # previous leader may have attached the interface and then died before
+        # booting the Linode (pending_boot + offline).
+        if self._recover_in_progress_node(nodes, linodes, cidr, used_ips, prefix):
+            return
+
         if not pending:
             LOGGER.info("no pending nodes require VLAN attachment")
-            return
-
-        if not self.cfg.apply_changes and pending:
-            sample = ", ".join(f"{p['node']}:{p['linode_id']}" for p in pending[:3])
-            LOGGER.info("observe-only pending sample: %s", sample)
-            return
-
-        if self._recover_in_progress_node(nodes, linodes, cidr, used_ips, prefix):
             return
 
         for candidate in pending:
@@ -189,8 +259,6 @@ class VLANAttacherController:
                 return
             node_name = str(candidate["node"])
             linode_id = int(candidate["linode_id"])
-            config_id = int(candidate["config_id"])
-            config_data = dict(candidate["config"])
 
             if self._handoff_if_target_is_self(node_name):
                 return
@@ -206,28 +274,100 @@ class VLANAttacherController:
             used_ips.add(next_ip)
             ipam = f"{next_ip}/{prefix}"
 
-            LOGGER.info("attaching vlan to node=%s linode=%s ipam=%s", node_name, linode_id, ipam)
+            LOGGER.info(
+                "attaching vlan to node=%s linode=%s mode=%s ipam=%s",
+                node_name,
+                linode_id,
+                candidate["mode"],
+                ipam,
+            )
             self._label_node(node_name, STATUS_LABEL, STATUS_PENDING_BOOT)
-            self._cordon(node_name, True)
+            self._attach_vlan(candidate, ipam)
 
-            if self.cfg.drain_enabled:
-                self._drain_node(node_name, self.cfg.drain_timeout_seconds)
+    def _attach_vlan(self, candidate: dict[str, Any], ipam: str) -> None:
+        """Cordon, drain, power off, attach, and boot one node.
 
-            payload = self._build_updated_config(config_data, ipam)
-            LOGGER.info("node=%s using unified flow (shutdown -> update -> boot)", node_name)
+        The attach call is wrapped so that a failure after shutdown always
+        restores power to the Linode; leaving a node offline indefinitely was
+        a real failure mode on v1.35 nodes.
+        """
+        node_name = str(candidate["node"])
+        linode_id = int(candidate["linode_id"])
+        mode = str(candidate["mode"])
+
+        # Build and validate the config payload before taking the node down.
+        payload: dict[str, Any] | None = None
+        if mode != MODE_LINODE_INTERFACE:
+            payload = build_updated_config(dict(candidate["config"]), self.cfg.vlan_name, ipam)
+
+        self._cordon(node_name, True)
+        if self.cfg.drain_enabled:
+            self._drain_node(node_name, self.cfg.drain_timeout_seconds)
+
+        if not self.lease.try_acquire_or_renew():
+            LOGGER.info("lease lost before shutting down node=%s; deferring", node_name)
+            return
+
+        linode_status = self.linode.status(linode_id)
+        if linode_status == "shutting_down":
+            self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
+        elif linode_status != "offline":
+            LOGGER.info("shutting down node=%s linode=%s", node_name, linode_id)
             self.linode.shutdown(linode_id)
             self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
-            self.linode.config_update(linode_id, config_id, payload)
+
+        try:
+            if mode == MODE_LINODE_INTERFACE:
+                LOGGER.info("node=%s using Linode Interfaces flow (shutdown -> interface create -> boot)", node_name)
+                self.linode.interface_create_vlan(linode_id, self.cfg.vlan_name, ipam)
+            else:
+                LOGGER.info("node=%s using config profile flow (shutdown -> config update -> boot)", node_name)
+                assert payload is not None
+                self.linode.config_update(linode_id, int(candidate["config_id"]), payload)
             self.linode.boot(linode_id)
+        except Exception:  # noqa: BLE001
+            LOGGER.exception(
+                "failed to attach vlan to node=%s linode=%s mode=%s; restoring power",
+                node_name,
+                linode_id,
+                mode,
+            )
+            try:
+                self.core.patch_node(
+                    node_name,
+                    {
+                        "metadata": {
+                            "labels": {STATUS_LABEL: STATUS_ATTACH_FAILED},
+                            "annotations": {
+                                RETRY_ANNOTATION: str(int(time.time()) + self.cfg.attach_retry_seconds)
+                            },
+                        }
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("failed to set retry cooldown on node=%s", node_name)
+            try:
+                self.linode.boot(linode_id)
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("failed to restore power to linode=%s", linode_id)
+            try:
+                self._cordon(node_name, False)
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("failed to uncordon node=%s after attach failure", node_name)
+            raise
 
-            self._wait_node_not_ready(node_name, timeout_seconds=self.cfg.not_ready_wait_timeout_seconds)
-            self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
-            self._cleanup_stale_pods(node_name)
+        self._wait_node_not_ready(node_name, timeout_seconds=self.cfg.not_ready_wait_timeout_seconds)
+        self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
+        self._cleanup_stale_pods(node_name)
 
-            self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
-            self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
-            self._cordon(node_name, False)
-            LOGGER.info("node=%s completed vlan attach", node_name)
+        try:
+            self._annotate_node(node_name, RETRY_ANNOTATION, None)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("failed to clear retry annotation on node=%s", node_name)
+        self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
+        self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
+        self._cordon(node_name, False)
+        LOGGER.info("node=%s completed vlan attach", node_name)
 
     def _resolve_linodes(self, node_names: list[str]) -> dict[str, dict[str, Any]]:
         """Resolve Kubernetes node names to Linode records via per-node label filter.
@@ -303,8 +443,9 @@ class VLANAttacherController:
             if not self.lease.try_acquire_or_renew():
                 LOGGER.warning("lost lease during drain on node=%s", node_name)
                 return
-            time.sleep(interval)
-            elapsed += interval
+            sleep_for = min(interval, max(1, self.cfg.renew_interval_seconds))
+            time.sleep(sleep_for)
+            elapsed += sleep_for
             try:
                 remaining = self.core.list_namespaced_pod(
                     "",
@@ -366,6 +507,9 @@ class VLANAttacherController:
         except ApiException:
             return
         for node in data.items:
+            if not self.lease.try_acquire_or_renew():
+                LOGGER.info("lease lost during cordon cleanup")
+                return
             if not node.metadata or not node.metadata.name:
                 continue
             if not getattr(node.spec, "unschedulable", False):
@@ -375,9 +519,18 @@ class VLANAttacherController:
             if ready is None or ready.status != "True":
                 continue
             node_name = node.metadata.name
+            status = (node.metadata.labels or {}).get(STATUS_LABEL, "")
+            if status in {STATUS_PENDING_BOOT, STATUS_PENDING_REBOOT}:
+                LOGGER.info(
+                    "leaving in-progress cordon on node=%s (status=%s) for recovery",
+                    node_name,
+                    status,
+                )
+                continue
             LOGGER.info("cleaning up orphaned cordon on node=%s", node_name)
             self._cordon(node_name, False)
-            self._label_node(node_name, STATUS_LABEL, "cordon_cleaned")
+            if status != STATUS_ATTACH_FAILED:
+                self._label_node(node_name, STATUS_LABEL, "cordon_cleaned")
 
     def _recover_in_progress_node(
         self,
@@ -387,9 +540,15 @@ class VLANAttacherController:
         used_ips: set[str],
         prefix: int,
     ) -> bool:
+        if not self.cfg.apply_changes:
+            return False
+
         for node_name in nodes:
+            if not self.lease.try_acquire_or_renew():
+                LOGGER.info("lease lost during recovery")
+                return True
             status = self._node_label_value(node_name, STATUS_LABEL)
-            if status not in {STATUS_PENDING_BOOT, STATUS_PENDING_REBOOT}:
+            if status not in {STATUS_PENDING_BOOT, STATUS_PENDING_REBOOT, STATUS_ATTACH_FAILED}:
                 continue
 
             LOGGER.info("recovery mode: node=%s status=%s", node_name, status)
@@ -397,16 +556,38 @@ class VLANAttacherController:
             if candidate is None:
                 return True
 
-            config_data = dict(candidate["config"])
-            linode_id = int(candidate["linode_id"])
-            config_id = int(candidate["config_id"])
-
-            if self._has_vlan(config_data, self.cfg.vlan_name):
+            vlan_present = has_vlan(
+                candidate["mode"],
+                candidate["config"],
+                candidate["interfaces"],
+                self.cfg.vlan_name,
+            )
+            if status == STATUS_ATTACH_FAILED and not vlan_present:
+                # A VLAN-less attach_failed node is retried by the normal
+                # pending scan once its retry cooldown expires.
+                continue
+            if vlan_present:
+                linode_id = int(candidate["linode_id"])
+                linode_status = self.linode.status(linode_id)
+                if linode_status == "shutting_down":
+                    self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
+                    linode_status = "offline"
+                if linode_status == "offline":
+                    LOGGER.info(
+                        "recovery mode: vlan already present for node=%s but linode=%s is offline; booting",
+                        node_name,
+                        linode_id,
+                    )
+                    self.linode.boot(linode_id)
                 LOGGER.info("recovery mode: vlan already present for node=%s, waiting for Ready", node_name)
                 self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
-                ipam = self._extract_vlan_ipam(config_data)
+                ipam = self._extract_vlan_ipam(candidate)
                 if ipam:
                     self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
+                try:
+                    self._annotate_node(node_name, RETRY_ANNOTATION, None)
+                except Exception:  # noqa: BLE001
+                    LOGGER.warning("failed to clear retry annotation on node=%s", node_name)
                 self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
                 self._cordon(node_name, False)
                 return True
@@ -417,35 +598,27 @@ class VLANAttacherController:
             used_ips.add(next_ip)
             ipam = f"{next_ip}/{prefix}"
 
-            linode_status = self.linode.status(linode_id)
+            linode_status = self.linode.status(int(candidate["linode_id"]))
             if linode_status in {"booting", "running"} and not self._is_node_ready(node_name):
                 LOGGER.info(
                     "recovery mode: node=%s linode=%s status=%s, waiting for node readiness before forcing shutdown",
                     node_name,
-                    linode_id,
+                    candidate["linode_id"],
                     linode_status,
                 )
                 self._wait_node_ready(node_name, timeout_seconds=self.cfg.linode_wait_timeout_seconds)
                 return True
 
-            LOGGER.info("recovery mode: resuming attach for node=%s ipam=%s", node_name, ipam)
-            self._cordon(node_name, True)
-            if self.cfg.drain_enabled:
-                self._drain_node(node_name, self.cfg.drain_timeout_seconds)
-            payload = self._build_updated_config(config_data, ipam)
-            if linode_status == "shutting_down":
-                self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
-            elif linode_status != "offline":
-                self.linode.shutdown(linode_id)
-                self._wait_linode_status(linode_id, "offline", timeout_seconds=self.cfg.linode_wait_timeout_seconds)
-            self.linode.config_update(linode_id, config_id, payload)
-            self.linode.boot(linode_id)
-            self._wait_node_not_ready(node_name, timeout_seconds=self.cfg.not_ready_wait_timeout_seconds)
-            self._wait_node_ready(node_name, timeout_seconds=self.cfg.boot_wait_timeout_seconds)
-            self._cleanup_stale_pods(node_name)
-            self._label_node(node_name, "vlan-ip", ipam.replace("/", "_"))
-            self._label_node(node_name, STATUS_LABEL, STATUS_COMPLETED)
-            self._cordon(node_name, False)
+            if not self.lease.try_acquire_or_renew():
+                LOGGER.info("lease lost before resuming attach for node=%s", node_name)
+                return True
+            LOGGER.info(
+                "recovery mode: resuming attach for node=%s mode=%s ipam=%s",
+                node_name,
+                candidate["mode"],
+                ipam,
+            )
+            self._attach_vlan(candidate, ipam)
             return True
         return False
 
@@ -476,12 +649,53 @@ class VLANAttacherController:
         if not match:
             LOGGER.warning("no Linode found for node=%s", node_name)
             return None
-        configs = self.linode.configs_list(int(match["id"]))
+        linode_id = int(match["id"])
+        configs = self.linode.configs_list(linode_id)
         if not configs:
-            LOGGER.warning("no config found for node=%s linode=%s", node_name, match["id"])
+            LOGGER.warning("no config found for node=%s linode=%s", node_name, linode_id)
             return None
         config0 = configs[0]
-        return {"node": node_name, "linode_id": int(match["id"]), "config_id": int(config0["id"]), "config": config0}
+        config_interfaces = config0.get("interfaces") or []
+        if config_interfaces:
+            # Legacy configuration-profile node: do not depend on the v4beta
+            # Interfaces endpoint at all.
+            interfaces: list[dict[str, Any]] = []
+        else:
+            try:
+                interfaces = self.linode.interfaces_list(linode_id)
+            except Exception:  # noqa: BLE001
+                LOGGER.exception(
+                    "failed to read Linode Interfaces for node=%s linode=%s; skipping this cycle",
+                    node_name,
+                    linode_id,
+                )
+                return None
+        if not config_interfaces and not interfaces:
+            # Neither model reports interfaces.  Writing a config derived from
+            # this state could delete a real public/VPC interface.
+            LOGGER.warning(
+                "node=%s linode=%s reports no interfaces in either model; skipping",
+                node_name,
+                linode_id,
+            )
+            return None
+        mode = detect_interface_mode(config0, interfaces)
+        LOGGER.debug(
+            "node=%s linode=%s interface_mode=%s linode_interfaces=%s config_interfaces=%s",
+            node_name,
+            linode_id,
+            mode,
+            len(interfaces),
+            len(config0.get("interfaces") or []),
+        )
+        return {
+            "node": node_name,
+            "linode_id": linode_id,
+            "mode": mode,
+            "config_id": int(config0["id"]),
+            "config": config0,
+            "interfaces": interfaces,
+        }
 
     def _node_label_value(self, node_name: str, key: str) -> str:
         node = self.core.read_node(node_name)
@@ -489,11 +703,37 @@ class VLANAttacherController:
             return ""
         return str(node.metadata.labels.get(key, ""))
 
-    def _extract_vlan_ipam(self, config_data: dict[str, Any]) -> str:
-        for iface in config_data.get("interfaces", []):
-            if iface.get("purpose") == "vlan" and iface.get("label") == self.cfg.vlan_name:
-                return str(iface.get("ipam_address", ""))
-        return ""
+    def _node_annotation_value(self, node_name: str, key: str) -> str:
+        node = self.core.read_node(node_name)
+        if not node.metadata or not node.metadata.annotations:
+            return ""
+        return str(node.metadata.annotations.get(key, ""))
+
+    def _annotate_node(self, node_name: str, key: str, value: str | None) -> None:
+        body = {"metadata": {"annotations": {key: value}}}
+        self.core.patch_node(node_name, body)
+
+    def _attach_retry_blocked(self, node_name: str) -> bool:
+        """Return True while a node is in its post-failure cooldown.
+
+        Prevents a permanent API error (duplicate VLAN, interface limit, 403)
+        from power-cycling the node on every reconcile.
+        """
+        if self._node_label_value(node_name, STATUS_LABEL) != STATUS_ATTACH_FAILED:
+            return False
+        retry_at = self._node_annotation_value(node_name, RETRY_ANNOTATION)
+        try:
+            return int(retry_at) > int(time.time())
+        except (TypeError, ValueError):
+            return False
+
+    def _extract_vlan_ipam(self, candidate: dict[str, Any]) -> str:
+        return extract_vlan_ipam(
+            str(candidate["mode"]),
+            dict(candidate["config"]),
+            candidate["interfaces"],
+            self.cfg.vlan_name,
+        )
 
     def _delete_self_pod(self) -> None:
         if not self.cfg.pod_name:
@@ -560,16 +800,18 @@ class VLANAttacherController:
     def _used_vlan_ips(self, vlan_linode_ids: set[int]) -> set[str]:
         used: set[str] = set()
         for linode_id in vlan_linode_ids:
-            for conf in self.linode.configs_list(linode_id):
-                for iface in conf.get("interfaces", []):
-                    if iface.get("purpose") != "vlan":
-                        continue
-                    if iface.get("label") != self.cfg.vlan_name:
-                        continue
-                    ipam = str(iface.get("ipam_address", ""))
-                    if not ipam:
-                        continue
-                    used.add(ipam.split("/")[0])
+            self.lease.try_acquire_or_renew()
+            try:
+                configs = self.linode.configs_list(linode_id)
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("failed to read configs for vlan member linode=%s", linode_id)
+                configs = []
+            try:
+                interfaces = self.linode.interfaces_list(linode_id)
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("failed to read interfaces for vlan member linode=%s", linode_id)
+                interfaces = []
+            used |= collect_vlan_ipam(configs, interfaces, self.cfg.vlan_name)
         return used
 
     @staticmethod
@@ -609,8 +851,9 @@ class VLANAttacherController:
             if self._is_node_ready(node_name):
                 LOGGER.info("node=%s is Ready", node_name)
                 return
-            time.sleep(interval)
-            elapsed += interval
+            sleep_for = min(interval, max(1, self.cfg.renew_interval_seconds))
+            time.sleep(sleep_for)
+            elapsed += sleep_for
         raise TimeoutError(f"Node {node_name} did not become Ready within {timeout_seconds}s")
 
     def _wait_node_not_ready(self, node_name: str, timeout_seconds: int) -> None:
@@ -625,8 +868,9 @@ class VLANAttacherController:
             if not self._is_node_ready(node_name):
                 LOGGER.info("node=%s is NotReady", node_name)
                 return
-            time.sleep(interval)
-            elapsed += interval
+            sleep_for = min(interval, max(1, self.cfg.renew_interval_seconds))
+            time.sleep(sleep_for)
+            elapsed += sleep_for
         LOGGER.warning("node=%s did not transition to NotReady within %ss", node_name, timeout_seconds)
 
     def _wait_linode_status(self, linode_id: int, desired_status: str, timeout_seconds: int) -> None:
@@ -641,8 +885,9 @@ class VLANAttacherController:
             status = self.linode.status(linode_id)
             if status == desired_status:
                 return
-            time.sleep(interval)
-            elapsed += interval
+            sleep_for = min(interval, max(1, self.cfg.renew_interval_seconds))
+            time.sleep(sleep_for)
+            elapsed += sleep_for
         raise TimeoutError(f"Linode {linode_id} did not reach status {desired_status} in {timeout_seconds}s")
 
     def _cluster_all_ready(self, excluding: str) -> bool:
@@ -683,40 +928,5 @@ class VLANAttacherController:
                 unschedulable,
             )
 
-    def _build_updated_config(self, current: dict[str, Any], ipam: str) -> dict[str, Any]:
-        interfaces: list[dict[str, Any]] = []
-        for interface in current.get("interfaces", []):
-            if interface.get("purpose") == "vlan" and interface.get("label") == self.cfg.vlan_name:
-                continue
-            cleaned = {k: v for k, v in interface.items() if k not in {"id", "active", "vpc_id"}}
-            if cleaned.get("purpose") == "vpc" and isinstance(cleaned.get("ipv6"), dict):
-                cleaned["ipv6"]["is_public"] = True
-            interfaces.append(cleaned)
-
-        has_public = any(iface.get("purpose") == "public" for iface in interfaces)
-        has_vpc = any(iface.get("purpose") == "vpc" for iface in interfaces)
-        if not has_public and not has_vpc:
-            interfaces.insert(0, {"purpose": "public"})
-
-        interfaces.append({"purpose": "vlan", "label": self.cfg.vlan_name, "ipam_address": ipam})
-        return {
-            "kernel": current.get("kernel"),
-            "run_level": current.get("run_level"),
-            "virt_mode": current.get("virt_mode"),
-            "root_device": current.get("root_device"),
-            "helpers": current.get("helpers"),
-            "devices": current.get("devices"),
-            "memory_limit": current.get("memory_limit"),
-            "comments": current.get("comments", ""),
-            "interfaces": interfaces,
-        }
-
     def _sleep_with_stop(self, seconds: int) -> None:
         self.stop_event.wait(timeout=max(1, seconds))
-
-    @staticmethod
-    def _has_vlan(config: dict[str, Any], vlan_name: str) -> bool:
-        for iface in config.get("interfaces", []):
-            if iface.get("purpose") == "vlan" and iface.get("label") == vlan_name:
-                return True
-        return False
