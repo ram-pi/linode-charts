@@ -76,6 +76,8 @@ spec:
               value: {{ .Values.boot.drain.enabled | quote }}
             - name: DRAIN_TIMEOUT
               value: {{ .Values.boot.drain.timeoutSeconds | quote }}
+            - name: ATTACH_RETRY_SECONDS
+              value: {{ .Values.controller.attachRetrySeconds | quote }}
             - name: MY_POD_NAME
               valueFrom:
                 fieldRef:

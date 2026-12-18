@@ -47,6 +47,11 @@ deployment:
   # -- Tolerations for the controller pod.
   tolerations: []
 
+controller:
+  # -- Cooldown in seconds after a failed VLAN attach before retrying a node.
+  # Prevents a permanent API error from power-cycling the node every poll.
+  attachRetrySeconds: 300
+
 boot:
   # -- Whether to boot nodes after attaching the VLAN interface.
   # On LKE Enterprise the sequence is: shutdown -> config-update -> boot.

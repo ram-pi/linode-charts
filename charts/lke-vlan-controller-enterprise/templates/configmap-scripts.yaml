@@ -13,20 +13,25 @@ data:
     #!/bin/sh
     # register.sh — Stateless VLAN controller for LKE Enterprise.
     #
-    # Enterprise differences vs standard LKE:
-    #   - Shutdown before config-update (required when VPC interface is active).
-    #   - Boot (not reboot) after config-update (Linode is offline).
-    #   - Do NOT inject public interface (VPC with NAT 1:1 provides connectivity).
-    #   - Preserve VPC interfaces as-is (strip read-only fields: id, active, vpc_id).
+    # LKE Enterprise differences vs standard LKE:
+    #   - Shutdown before attaching the VLAN (required while a VPC interface is active).
+    #   - Boot (not reboot) after the attach (Linode is offline).
+    #   - Do NOT inject a public interface (VPC with NAT 1:1 provides connectivity).
+    #   - Keep helpers.network intact (Network Helper configures the VLAN interface).
+    #
+    # Two interface models are supported:
+    #   - config (LKE-E <= v1.34): interfaces live in the Linode config profile.
+    #   - linode_interface (LKE-E >= v1.35): interfaces live at
+    #     /v4beta/linode/instances/{id}/interfaces and the config profile is empty.
     #
     # Reconciliation logic (runs every 60s):
     #   1. List all Kubernetes nodes.
-    #   2. Classify each node via the Linode API:
-    #        needs_config  — VLAN interface absent from Linode config
-    #        needs_reboot  — VLAN in config, vlan-ip label absent from K8s node
-    #        done          — VLAN in config AND vlan-ip label present
+    #   2. Detect each node's interface model and classify it:
+    #        needs_config  — VLAN interface absent
+    #        needs_reboot  — VLAN present but vlan-ip label absent from the K8s node
+    #        done          — VLAN present AND vlan-ip label present
     #   3. For needs_config nodes: assign a free IP, shut down the Linode,
-    #      update the Linode config (offline), then add to needs_reboot.
+    #      attach the VLAN using the node's model, then boot it.
     #   4. Boot needs_reboot nodes one at a time (rolling, serialised).
     #        MY_NODE is always processed last.
     #   5. Set the vlan-ip label only after the node is back to Ready.
@@ -47,6 +52,7 @@ data:
     EXCLUDED_IPS="${EXCLUDED_IPS:-}"
     DRAIN_ENABLED="${DRAIN_ENABLED:-true}"
     DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-120}"
+    ATTACH_RETRY_SECONDS="${ATTACH_RETRY_SECONDS:-300}"
     VLAN_PREFIX="${VLAN_CIDR#*/}"
     if [ -z "$VLAN_PREFIX" ] || [ "$VLAN_PREFIX" = "$VLAN_CIDR" ]; then
       echo "ERROR: VLAN_CIDR must include a prefix length (for example 172.30.0.0/23)"
@@ -251,6 +257,42 @@ data:
           done
     }
 
+    # ── Helper: Linode Interfaces API (Kubernetes v1.35+) ─────────────────────
+    # From LKE Enterprise v1.35, worker nodes use Linode Interfaces: the
+    # configuration profile has interfaces=null and the real interfaces live
+    # at /v4beta/linode/instances/{id}/interfaces.  Legacy (<=v1.34) nodes keep
+    # using configuration-profile interfaces.
+    linode_interfaces_json() {
+      local linode_id="$1" out="$2" code
+      code=$(curl -s --connect-timeout 10 --max-time 30 -o "$out" -w "%{http_code}" \
+        -H "Authorization: Bearer ${LINODE_CLI_TOKEN}" \
+        "https://api.linode.com/v4beta/linode/instances/${linode_id}/interfaces")
+      case "$code" in
+        200) return 0 ;;
+        404) echo '{"interfaces":[]}' > "$out"; return 0 ;;
+        *) echo "WARN: GET interfaces for Linode $linode_id returned HTTP $code" >&2; return 1 ;;
+      esac
+    }
+
+    create_vlan_interface() {
+      local linode_id="$1" vlan="$2" ipam="$3" out code body
+      out=$(mktemp /tmp/iface_create.XXXXXX)
+      body=$(jq -nc --arg vlan "$vlan" --arg ipam "$ipam" \
+        '{vlan:{vlan_label:$vlan,ipam_address:$ipam}}')
+      code=$(curl -s --connect-timeout 10 --max-time 30 -o "$out" -w "%{http_code}" -X POST \
+        -H "Authorization: Bearer ${LINODE_CLI_TOKEN}" \
+        -H "Content-Type: application/json" \
+        --data "$body" \
+        "https://api.linode.com/v4beta/linode/instances/${linode_id}/interfaces")
+      if [ "$code" != "200" ] && [ "$code" != "201" ]; then
+        echo "ERROR: POST interface for Linode $linode_id returned HTTP $code: $(cat "$out")"
+        rm -f "$out"
+        return 1
+      fi
+      rm -f "$out"
+      return 0
+    }
+
     # ── Helper: wait for Linode to reach "offline" status ────────────────────
     wait_linode_offline() {
       local linode_id="$1" timeout="${2:-300}"
@@ -356,11 +398,19 @@ data:
       # so we don't interfere with an in-progress shutdown/boot.
       jq -r '.items[] | select(.spec.unschedulable == true) | .metadata.name' "$out" \
         | while read -r node; do
+            status=$(jq -r --arg n "$node" '.items[] | select(.metadata.name==$n) | .metadata.labels["lke-vlan-controller-status"] // empty' "$out" 2>/dev/null || true)
+            if [ "$status" = "pending_reboot" ] || [ "$status" = "pending_boot" ]; then
+              echo "INFO: leaving in-progress cordon on node $node (status=$status) for recovery"
+              continue
+            fi
             ready=$(jq -r --arg n "$node" '.items[] | select(.metadata.name==$n) | (.status.conditions[] | select(.type=="Ready") | .status)' "$out" 2>/dev/null || true)
             if [ "$ready" = "True" ]; then
               echo "INFO: cleaning up orphaned cordon on node $node"
               uncordon_node "$node"
-              label_node "$node" "lke-vlan-controller-status" "cordon_cleaned"
+              # Preserve attach_failed so its retry cooldown is not bypassed.
+              if [ "$status" != "attach_failed" ]; then
+                label_node "$node" "lke-vlan-controller-status" "cordon_cleaned"
+              fi
             else
               echo "INFO: node $node is cordoned and NotReady; leaving cordon in place"
             fi
@@ -526,6 +576,20 @@ data:
           fi
         fi
 
+        # Honor the retry cooldown set after a failed attach.  Without this a
+        # permanent API error would power-cycle the node every reconcile.
+        NODE_STATUS=$(jq -r --arg n "$NODE_NAME" \
+          '.items[] | select(.metadata.name==$n) | .metadata.labels["lke-vlan-controller-status"] // empty' \
+          /tmp/nodes.json 2>/dev/null || true)
+        RETRY_AT=$(jq -r --arg n "$NODE_NAME" \
+          '.items[] | select(.metadata.name==$n) | .metadata.annotations["lke-vlan-controller-retry-at"] // empty' \
+          /tmp/nodes.json 2>/dev/null || true)
+        case "$RETRY_AT" in ''|*[!0-9]*) RETRY_AT=0 ;; esac
+        if [ "$NODE_STATUS" = "attach_failed" ] && [ "$RETRY_AT" -gt "$(date -u +%s)" ]; then
+          echo "INFO: node $NODE_NAME attach_failed; retry cooldown active (retry-at=$RETRY_AT) -- skipping"
+          continue
+        fi
+
         CONFIGS=$(linode-cli linodes configs-list "$LINODE_ID" --json 2>/dev/null)
         CONFIG_ID=$(echo "$CONFIGS" | jq -r '.[0].id')
         if [ -z "$CONFIG_ID" ] || [ "$CONFIG_ID" = "null" ]; then
@@ -533,31 +597,92 @@ data:
           continue
         fi
 
-        HAS_VLAN=$(echo "$CONFIGS" | jq -r \
-          --arg vlan "$VLAN_NAME" \
-          '.[0].interfaces[]? | select(.purpose=="vlan" and .label==$vlan) | .label // empty' \
-          2>/dev/null | head -1)
-        # LKE Enterprise uses VPC interface (NAT 1:1), not public.
-        # Check for either purpose so the controller works on both.
-        HAS_PUBLIC_OR_VPC=$(echo "$CONFIGS" | jq -r \
-          '.[0].interfaces[]? | select(.purpose=="public" or .purpose=="vpc") | .purpose // empty' \
-          2>/dev/null | head -1)
-
-        if [ -z "$HAS_VLAN" ] || [ -z "$HAS_PUBLIC_OR_VPC" ]; then
-          echo "INFO: node $NODE_NAME needs VLAN config"
-          NEEDS_CONFIG="$NEEDS_CONFIG $NODE_NAME:$LINODE_ID:$CONFIG_ID"
+        # Detect the interface model.  v1.35+ LKE Enterprise nodes use Linode
+        # Interfaces (configuration profile interfaces is null); older nodes
+        # use configuration-profile interfaces.
+        IFACES_JSON=$(mktemp /tmp/node_interfaces.XXXXXX)
+        IFACES_OK=true
+        if ! linode_interfaces_json "$LINODE_ID" "$IFACES_JSON"; then
+          # Do not let a transient v4beta failure disable legacy nodes.
+          IFACES_OK=false
+          echo '{"interfaces":[]}' > "$IFACES_JSON"
+        fi
+        if ! jq -e . "$IFACES_JSON" >/dev/null 2>&1; then
+          echo "WARN: invalid interfaces JSON for node $NODE_NAME -- skipping"
+          rm -f "$IFACES_JSON"
+          continue
+        fi
+        CONFIG_IFACE_COUNT=$(echo "$CONFIGS" | jq -r '((.[0].interfaces) // []) | length' 2>/dev/null || echo 0)
+        LINODE_IFACE_COUNT=$(jq -r '((.interfaces) // []) | length' "$IFACES_JSON" 2>/dev/null || echo 0)
+        if [ "$IFACES_OK" != "true" ]; then
+          if [ "$CONFIG_IFACE_COUNT" -eq 0 ]; then
+            echo "WARN: cannot read interfaces for node $NODE_NAME and no config interfaces -- skipping"
+            rm -f "$IFACES_JSON"
+            continue
+          fi
+          echo "WARN: interfaces endpoint unavailable for legacy node $NODE_NAME -- using config model"
+          LINODE_IFACE_COUNT=0
+        fi
+        if [ "$LINODE_IFACE_COUNT" -eq 0 ] && [ "$CONFIG_IFACE_COUNT" -eq 0 ]; then
+          # Neither model reports interfaces.  Writing a config derived from
+          # this state could delete a real public/VPC interface, so skip.
+          echo "WARN: node $NODE_NAME reports no interfaces in either model -- skipping"
+          rm -f "$IFACES_JSON"
+          continue
+        fi
+        if [ "$LINODE_IFACE_COUNT" -gt 0 ] && [ "$CONFIG_IFACE_COUNT" -eq 0 ]; then
+          IFACE_MODE="linode_interface"
         else
-          # VLAN is in the Linode config.  The vlan-ip label is the completion
-          # marker: it is set only after the node returns to Ready post-boot.
+          IFACE_MODE="config"
+        fi
+
+        if [ "$IFACE_MODE" = "linode_interface" ]; then
+          HAS_VLAN=$(jq -r --arg vlan "$VLAN_NAME" \
+            '(.interfaces // [])[] | select((.vlan.vlan_label // "")==$vlan) | .vlan.vlan_label' \
+            "$IFACES_JSON" | head -1)
+          HAS_PUBLIC_OR_VPC=$(jq -r \
+            '(.interfaces // [])[] | select(.public != null or .vpc != null) | "yes"' \
+            "$IFACES_JSON" | head -1)
+          VLAN_IPAM=$(jq -r --arg vlan "$VLAN_NAME" \
+            '(.interfaces // [])[] | select((.vlan.vlan_label // "")==$vlan) | (.vlan.ipam_address // empty)' \
+            "$IFACES_JSON" | head -1)
+        else
+          HAS_VLAN=$(echo "$CONFIGS" | jq -r \
+            --arg vlan "$VLAN_NAME" \
+            '.[0].interfaces[]? | select(.purpose=="vlan" and .label==$vlan) | .label // empty' \
+            2>/dev/null | head -1)
+          # LKE Enterprise uses VPC interface (NAT 1:1), not public.
+          # Check for either purpose so the controller works on both.
+          HAS_PUBLIC_OR_VPC=$(echo "$CONFIGS" | jq -r \
+            '.[0].interfaces[]? | select(.purpose=="public" or .purpose=="vpc") | .purpose // empty' \
+            2>/dev/null | head -1)
+          VLAN_IPAM=$(echo "$CONFIGS" | jq -r \
+            --arg vlan "$VLAN_NAME" \
+            '.[0].interfaces[]? | select(.purpose=="vlan" and .label==$vlan) | (.ipam_address // empty)' \
+            2>/dev/null | head -1)
+        fi
+        rm -f "$IFACES_JSON"
+
+        if [ -z "$HAS_VLAN" ]; then
+          echo "INFO: node $NODE_NAME needs VLAN config (mode=$IFACE_MODE)"
+          NEEDS_CONFIG="$NEEDS_CONFIG $NODE_NAME:$LINODE_ID:$CONFIG_ID:$IFACE_MODE"
+        else
+          if [ -z "$HAS_PUBLIC_OR_VPC" ]; then
+            echo "WARN: node $NODE_NAME has VLAN $VLAN_NAME but no public/VPC interface -- leaving node unchanged"
+            continue
+          fi
+          # VLAN is attached.  The vlan-ip label is the completion marker: it
+          # is set only after the node returns to Ready post-boot.
           HAS_LABEL=$(jq -r \
             --arg n "$NODE_NAME" \
             '.items[] | select(.metadata.name==$n) | .metadata.labels["vlan-ip"] // empty' \
             /tmp/nodes.json)
           if [ -z "$HAS_LABEL" ]; then
-            VLAN_IP_LABEL=$(echo "$CONFIGS" | jq -r \
-              --arg vlan "$VLAN_NAME" \
-              '.[0].interfaces[] | select(.purpose=="vlan" and .label==$vlan) | .ipam_address' \
-              | tr '/' '_')
+            VLAN_IP_LABEL=$(printf '%s' "$VLAN_IPAM" | tr '/' '_')
+            if [ -z "$VLAN_IP_LABEL" ]; then
+              echo "WARN: node $NODE_NAME has VLAN but no IPAM address -- skipping"
+              continue
+            fi
             echo "INFO: node $NODE_NAME has VLAN config but no vlan-ip label -- needs reboot"
             NEEDS_REBOOT="$NEEDS_REBOOT $NODE_NAME:$LINODE_ID:$VLAN_IP_LABEL"
           else
@@ -584,27 +709,63 @@ data:
           echo "INFO: excluded IPs (reserved): $EXCLUDED_IPS"
         fi
 
-        VLAN_LINODES=$(curl -s \
+        IP_COLLECTION_OK=true
+        VLAN_JSON=$(mktemp /tmp/vlans.XXXXXX)
+        VLAN_CODE=$(curl -s --connect-timeout 10 --max-time 30 \
+          -o "$VLAN_JSON" -w "%{http_code}" \
           -H "Authorization: Bearer ${LINODE_CLI_TOKEN}" \
-          "https://api.linode.com/v4beta/networking/vlans" \
-          | jq -r --arg vlan "$VLAN_NAME" \
-              '.data[] | select(.label==$vlan) | .linodes[]' 2>/dev/null || true)
+          "https://api.linode.com/v4beta/networking/vlans")
+        if [ "$VLAN_CODE" != "200" ]; then
+          echo "WARN: GET /networking/vlans returned HTTP $VLAN_CODE -- deferring VLAN attach"
+          IP_COLLECTION_OK=false
+          VLAN_LINODES=""
+        else
+          VLAN_LINODES=$(jq -r --arg vlan "$VLAN_NAME" \
+            '.data[] | select(.label==$vlan) | .linodes[]' "$VLAN_JSON" 2>/dev/null || true)
+        fi
+        rm -f "$VLAN_JSON"
 
         for VL_ID in $VLAN_LINODES; do
+          renew_lease
+          # Legacy configuration-profile interfaces
           linode-cli linodes configs-list "$VL_ID" --json 2>/dev/null \
             | jq -r \
               --arg vlan "$VLAN_NAME" \
-              '.[].interfaces[] | select(.purpose=="vlan" and .label==$vlan) | .ipam_address // empty' \
+              '.[] | (.interfaces // [])[] | select(.purpose=="vlan" and .label==$vlan) | .ipam_address // empty' \
             | sed 's|/[0-9]*$||' \
             >> "$USED_IPS_FILE" 2>/dev/null || true
+
+          # Linode Interfaces (Kubernetes v1.35+).  Use the helper so HTTP
+          # errors are detected: an incomplete inventory could allocate an
+          # address that is already in use, so defer instead.
+          IF_JSON=$(mktemp /tmp/vlan_member_ifaces.XXXXXX)
+          if ! linode_interfaces_json "$VL_ID" "$IF_JSON"; then
+            echo "WARN: cannot read interfaces for VLAN member Linode $VL_ID -- deferring VLAN attach"
+            IP_COLLECTION_OK=false
+            rm -f "$IF_JSON"
+            break
+          fi
+          jq -r \
+            --arg vlan "$VLAN_NAME" \
+            '(.interfaces // [])[] | select((.vlan.vlan_label // "")==$vlan) | (.vlan.ipam_address // empty)' \
+            "$IF_JSON" \
+            | sed 's|/[0-9]*$||' \
+            >> "$USED_IPS_FILE" 2>/dev/null || true
+          rm -f "$IF_JSON"
         done
         echo "INFO: used IPs on VLAN ${VLAN_NAME}: $(tr '\n' ' ' < "$USED_IPS_FILE")"
+        if [ "$IP_COLLECTION_OK" != "true" ]; then
+          echo "WARN: VLAN IP inventory incomplete -- deferring VLAN attach this cycle"
+          NEEDS_CONFIG=""
+          rm -f "$USED_IPS_FILE"
+        fi
 
         for ENTRY in $NEEDS_CONFIG; do
           renew_lease
           NODE_NAME=$(echo "$ENTRY" | cut -d: -f1)
           LINODE_ID=$(echo "$ENTRY" | cut -d: -f2)
           CONFIG_ID=$(echo "$ENTRY" | cut -d: -f3)
+          IFACE_MODE=$(echo "$ENTRY" | cut -d: -f4)
 
           LINODE_STATUS=$(linode-cli linodes view "$LINODE_ID" --json 2>/dev/null \
             | jq -r '.[0].status' || true)
@@ -646,32 +807,45 @@ data:
           echo "INFO: assigning $IPAM to node $NODE_NAME (Linode $LINODE_ID)"
           echo "$NEW_IP" >> "$USED_IPS_FILE"
 
-          CURRENT_CONFIG=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json 2>/dev/null \
-            | jq '.[0]')
+          UPDATED_CONFIG=""
+          if [ "$IFACE_MODE" = "config" ]; then
+            CURRENT_CONFIG=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json 2>/dev/null \
+              | jq '.[0]' 2>/dev/null || true)
+            if [ -z "$CURRENT_CONFIG" ] || [ "$CURRENT_CONFIG" = "null" ]; then
+              echo "ERROR: could not read config for $NODE_NAME -- skipping without shutdown"
+              continue
+            fi
 
-          # Build updated config JSON:
-          #   - Preserve ALL existing non-VLAN interfaces (strip read-only fields)
-          #   - Do NOT inject a public interface (VPC with NAT 1:1 provides connectivity)
-          #   - Keep helpers.network intact (Network Helper is needed to configure the VLAN interface)
-          UPDATED_CONFIG=$(echo "$CURRENT_CONFIG" | jq -c \
-            --arg vlan "$VLAN_NAME" \
-            --arg ipam "$IPAM" \
-            '{
-              kernel: .kernel,
-              run_level: .run_level,
-              virt_mode: .virt_mode,
-              root_device: .root_device,
-              helpers: .helpers,
-              devices: .devices,
-              memory_limit: .memory_limit,
-              comments: (.comments // ""),
-              interfaces: (
-                [.interfaces[] | select(.purpose != "vlan" or .label != $vlan)
-                  | del(.id, .active, .vpc_id)
-                  | if .purpose == "vpc" and .ipv6 != null then .ipv6.is_public = true else . end]
-                + [{"purpose":"vlan","label":$vlan,"ipam_address":$ipam}]
-              )
-            }')
+            # Build updated config JSON:
+            #   - Preserve ALL existing non-VLAN interfaces (strip read-only fields)
+            #   - Do NOT inject a public interface (VPC with NAT 1:1 provides connectivity)
+            #   - Keep helpers.network intact (Network Helper configures the VLAN interface)
+            #   - Treat interfaces=null as [] (Linode Interfaces nodes have no config interfaces)
+            UPDATED_CONFIG=$(echo "$CURRENT_CONFIG" | jq -c \
+              --arg vlan "$VLAN_NAME" \
+              --arg ipam "$IPAM" \
+              '{
+                kernel: .kernel,
+                run_level: .run_level,
+                virt_mode: .virt_mode,
+                root_device: .root_device,
+                helpers: .helpers,
+                devices: .devices,
+                memory_limit: .memory_limit,
+                comments: (.comments // ""),
+                interfaces: (
+                  [(.interfaces // [])[] | select(.purpose != "vlan" or .label != $vlan)
+                    | del(.id, .active, .vpc_id)
+                    | if .purpose == "vpc" and .ipv6 != null then .ipv6.is_public = true else . end]
+                  + [{"purpose":"vlan","label":$vlan,"ipam_address":$ipam}]
+                )
+              }' 2>/dev/null || true)
+
+            if [ -z "$UPDATED_CONFIG" ]; then
+              echo "ERROR: could not build config payload for $NODE_NAME -- skipping without shutdown"
+              continue
+            fi
+          fi
 
           # Cordon, drain, and shut down before config-update.
           # The Linode API requires the instance to be offline when a VPC
@@ -684,23 +858,61 @@ data:
             fi
 
             echo "INFO: shutting down Linode $LINODE_ID (node $NODE_NAME)"
-            linode-cli linodes shutdown "$LINODE_ID" >/dev/null
-            wait_linode_offline "$LINODE_ID"
+            if ! linode-cli linodes shutdown "$LINODE_ID" >/dev/null; then
+              echo "ERROR: shutdown request failed for Linode $LINODE_ID -- deferring"
+              uncordon_node "$NODE_NAME" || true
+              continue
+            fi
+            if ! wait_linode_offline "$LINODE_ID"; then
+              echo "ERROR: Linode $LINODE_ID did not power off -- deferring"
+              uncordon_node "$NODE_NAME" || true
+              continue
+            fi
           else
-            echo "INFO: skipping drain/shutdown for $NODE_NAME (already offline)"
+            echo "INFO: bypassing drain/shutdown for $NODE_NAME (linode=$LINODE_STATUS, k8s_ready=$NODE_K8S_READY)"
           fi
 
-          echo "INFO: updating config $CONFIG_ID on Linode $LINODE_ID"
-          linode-cli linodes config-update "$LINODE_ID" "$CONFIG_ID" \
-            --raw-body "$UPDATED_CONFIG" \
-            >/dev/null
-          echo "INFO: config updated for node $NODE_NAME"
+          # Attach the VLAN using the model the node actually uses.
+          renew_lease
+          ATTACH_OK=true
+          if [ "$IFACE_MODE" = "linode_interface" ]; then
+            echo "INFO: creating VLAN interface on Linode $LINODE_ID (mode=linode_interface)"
+            create_vlan_interface "$LINODE_ID" "$VLAN_NAME" "$IPAM" || ATTACH_OK=false
+          else
+            echo "INFO: updating config $CONFIG_ID on Linode $LINODE_ID (mode=config)"
+            linode-cli linodes config-update "$LINODE_ID" "$CONFIG_ID" \
+              --raw-body "$UPDATED_CONFIG" \
+              >/dev/null || ATTACH_OK=false
+          fi
+
+          if [ "$ATTACH_OK" != "true" ]; then
+            # Never leave a node powered off after a failed attach, and back
+            # off so a permanent error cannot power-cycle the node every poll.
+            # Restore power BEFORE any metadata write: a failed PATCH must not
+            # abort the recovery action under `set -e`.
+            echo "ERROR: VLAN attach failed for $NODE_NAME -- restoring power and backing off"
+            if ! linode-cli linodes boot "$LINODE_ID" >/dev/null; then
+              echo "ERROR: failed to restore power to Linode $LINODE_ID -- manual intervention may be required"
+            fi
+            label_node "$NODE_NAME" "lke-vlan-controller-status" "attach_failed" || true
+            annotate_node "$NODE_NAME" "lke-vlan-controller-retry-at" "$(( $(date -u +%s) + ATTACH_RETRY_SECONDS ))" || true
+            uncordon_node "$NODE_NAME" || true
+            continue
+          fi
+          echo "INFO: VLAN interface attached for node $NODE_NAME"
 
           # Boot and wait for Ready.
           # vlan-ip label is set AFTER boot succeeds (stateless completion marker).
           VLAN_IP_LABEL=$(echo "$IPAM" | tr '/' '_')
           echo "INFO: booting Linode $LINODE_ID (node $NODE_NAME)"
-          linode-cli linodes boot "$LINODE_ID" >/dev/null
+          if ! linode-cli linodes boot "$LINODE_ID" >/dev/null; then
+            echo "ERROR: failed to boot Linode $LINODE_ID after attach -- setting retry cooldown"
+            label_node "$NODE_NAME" "lke-vlan-controller-status" "attach_failed" || true
+            annotate_node "$NODE_NAME" "lke-vlan-controller-retry-at" "$(( $(date -u +%s) + ATTACH_RETRY_SECONDS ))" || true
+            uncordon_node "$NODE_NAME" || true
+            continue
+          fi
+          annotate_node "$NODE_NAME" "lke-vlan-controller-retry-at" null || true
           wait_node_not_ready "$NODE_NAME"
           if ! wait_node_ready "$NODE_NAME"; then
             echo "WARN: node $NODE_NAME did not become Ready in time -- will retry next iteration"
@@ -768,11 +980,23 @@ data:
             # Shut down first if the Linode is still running
             if [ "$LINODE_STATUS" != "offline" ]; then
               echo "INFO: shutting down Linode $LINODE_ID before boot"
-              linode-cli linodes shutdown "$LINODE_ID" >/dev/null
-              wait_linode_offline "$LINODE_ID"
+              if ! linode-cli linodes shutdown "$LINODE_ID" >/dev/null; then
+                echo "ERROR: shutdown request failed for Linode $LINODE_ID -- retrying next iteration"
+                uncordon_node "$NODE_NAME" || true
+                continue
+              fi
+              if ! wait_linode_offline "$LINODE_ID"; then
+                echo "ERROR: Linode $LINODE_ID did not power off -- retrying next iteration"
+                uncordon_node "$NODE_NAME" || true
+                continue
+              fi
             fi
 
-            linode-cli linodes boot "$LINODE_ID" >/dev/null
+            if ! linode-cli linodes boot "$LINODE_ID" >/dev/null; then
+              echo "ERROR: failed to boot Linode $LINODE_ID -- retrying next iteration"
+              uncordon_node "$NODE_NAME" || true
+              continue
+            fi
             if ! wait_node_ready "$NODE_NAME"; then
               echo "WARN: node $NODE_NAME did not become Ready in time -- will retry next iteration"
               uncordon_node "$NODE_NAME"
@@ -780,6 +1004,7 @@ data:
             fi
             cleanup_stale_pods "$NODE_NAME"
 
+            annotate_node "$NODE_NAME" "lke-vlan-controller-retry-at" null
             label_node "$NODE_NAME" "vlan-ip" "$VLAN_IP_LABEL"
             label_node "$NODE_NAME" "lke-vlan-controller-status" "completed"
             uncordon_node "$NODE_NAME"
@@ -808,10 +1033,22 @@ data:
             drain_node "$NODE_NAME"
           fi
 
-          linode-cli linodes shutdown "$LINODE_ID" >/dev/null
-          wait_linode_offline "$LINODE_ID"
+          if ! linode-cli linodes shutdown "$LINODE_ID" >/dev/null; then
+            echo "ERROR: shutdown request failed for Linode $LINODE_ID -- retrying next iteration"
+            uncordon_node "$NODE_NAME" || true
+            continue
+          fi
+          if ! wait_linode_offline "$LINODE_ID"; then
+            echo "ERROR: Linode $LINODE_ID did not power off -- retrying next iteration"
+            uncordon_node "$NODE_NAME" || true
+            continue
+          fi
 
-          linode-cli linodes boot "$LINODE_ID" >/dev/null
+          if ! linode-cli linodes boot "$LINODE_ID" >/dev/null; then
+            echo "ERROR: failed to boot Linode $LINODE_ID -- retrying next iteration"
+            uncordon_node "$NODE_NAME" || true
+            continue
+          fi
           wait_node_not_ready "$NODE_NAME"
           if ! wait_node_ready "$NODE_NAME"; then
             echo "WARN: node $NODE_NAME did not become Ready in time -- will retry next iteration"

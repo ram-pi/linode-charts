@@ -115,7 +115,7 @@ create-lke-enterprise:
 
 ## create-vlan-vm: Create a VM with a public IP and a VLAN interface for testing
 ##   Override defaults: VM_LABEL, VM_TYPE, VM_IMAGE, REGION, VLAN_LABEL, VLAN_IP
-##   Example: make create-vlan-vm VLAN_LABEL=my-vlan VLAN_IP=10.0.0.254/24
+##   Example: make create-vlan-vm VLAN_LABEL=my-vlan VLAN_IP=172.20.200.254/24
 .PHONY: create-vlan-vm
 create-vlan-vm:
 	@ROOT_PASS="$$(openssl rand -base64 24)"; \
@@ -252,10 +252,13 @@ verify-nat-gw:
 lint:
 	helm lint charts/*
 
+# ── Tests (see tests/Makefile, included below) ─────────────────────────────────
+include tests/Makefile
+
 # ── Help ─────────────────────────────────────────────────────────────────────
 
 .PHONY: help
 help:
-	@grep -E '^##' Makefile | sed 's/^## //'
+	@grep -hE '^##' Makefile tests/Makefile | sed 's/^## //'
 
 .DEFAULT_GOAL := help

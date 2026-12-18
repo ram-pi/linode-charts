@@ -80,6 +80,8 @@ spec:
               value: {{ .Values.leaderElection.renewIntervalSeconds | quote }}
             - name: POLL_INTERVAL_SECONDS
               value: {{ .Values.controller.pollIntervalSeconds | quote }}
+            - name: ATTACH_RETRY_SECONDS
+              value: {{ .Values.controller.attachRetrySeconds | quote }}
             - name: NODE_SELECTOR
               value: {{ include "lke-vlan-controller-python.nodeSelectorEnv" . | quote }}
             - name: APPLY_CHANGES

@@ -39,14 +39,14 @@ helm upgrade --install lke-vlan-controller oci://ghcr.io/ram-pi/lke-vlan-control
 ### lke-vlan-controller-enterprise
 ```bash
 helm upgrade --install lke-vlan-controller-enterprise oci://ghcr.io/ram-pi/lke-vlan-controller-enterprise \
-  --version 0.2.5 --namespace lke-vlan-controller --create-namespace \
+  --version 0.3.0 --namespace lke-vlan-controller --create-namespace \
   --set vlan.name=my-vlan --set vlan.cidr=172.20.200.0/24 --set linodeToken=<TOKEN>
 ```
 
 ### universal-lke-vlan-controller
 ```bash
 helm upgrade --install universal-lke-vlan-controller oci://ghcr.io/ram-pi/universal-lke-vlan-controller \
-  --version 0.2.1 --namespace lke-vlan-controller --create-namespace \
+  --version 0.3.0 --namespace lke-vlan-controller --create-namespace \
   --set vlan.name=my-vlan --set vlan.cidr=172.16.1.0/24 \
   --set 'vlan.excludedIPs={172.16.1.1,172.16.1.2}' \
   --set 'controller.nodeSelector.vlan=enabled' \

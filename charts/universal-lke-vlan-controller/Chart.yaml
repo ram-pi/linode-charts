@@ -5,8 +5,8 @@ description: >
   Uses Kubernetes Lease leader election for active/standby operation and
   performs rolling shutdown -> config-update -> boot sequencing.
 type: application
-version: 0.2.1
-appVersion: "0.2.1"
+version: 0.3.0
+appVersion: "0.3.0"
 keywords:
   - linode
   - vlan

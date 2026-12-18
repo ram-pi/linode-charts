@@ -2,12 +2,12 @@ apiVersion: v2
 name: lke-vlan-controller-enterprise
 description: >
   Assigns VLAN interfaces to LKE Enterprise nodes and manages rolling reboots.
-  Handles LKE Enterprise VPC interface requirements: shuts down the Linode
-  before config-update (required when VPC interface is active) and preserves
-  the Linode Network Helper so DHCP/IPv6 SLAAC and VLAN configuration remain
-  functional after reboot.
+  Supports both configuration-profile interfaces (LKE-E <=1.34) and Linode
+  Interfaces (LKE-E >=1.35): shuts down the Linode before attaching an
+  interface, preserves the Network Helper, and keeps DHCP/IPv6 SLAAC working
+  after reboot.
 type: application
-version: 0.2.5
+version: 0.3.0
 appVersion: "1.0.0"
 keywords:
   - linode

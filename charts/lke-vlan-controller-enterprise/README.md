@@ -3,11 +3,14 @@
 Variant of [lke-vlan-controller](../lke-vlan-controller/) designed for **LKE Enterprise** clusters, which use VPC-based networking instead of direct public interfaces.
 
 - **Deployment** — multiple replicas are supported for hot-standby failover, but leader election still serialises VLAN attachment so only one pod actively processes nodes at a time
-- **Shutdown-before-update** — shuts the Linode down before calling `config-update`, required on LKE Enterprise because the VPC interface is always active
-- **Network Helper preserved** — the controller preserves the Linode Network Helper and ensures IPv6 SLAAC and VLAN configuration remain functional. The controller may set `ipv6.is_public = true` for the VPC interface when necessary to retain routable IPv6 addresses used by the kubelet and control-plane reachability.
+- **Dual interface models** — supports configuration-profile interfaces (LKE-E <=1.34) and Linode Interfaces (LKE-E >=1.35). The model is detected per node; on >=1.35 the VLAN is attached with `POST /v4beta/linode/instances/{id}/interfaces`
+- **Shutdown-before-attach** — shuts the Linode down before changing the interface, required on LKE Enterprise because the VPC interface is always active. If the attach call fails, the controller restores power instead of leaving the node offline
+- **Network Helper preserved** — on configuration-profile nodes the controller preserves the Linode Network Helper and ensures IPv6 SLAAC and VLAN configuration remain functional. It may set `ipv6.is_public = true` for the VPC interface when necessary. Linode-Interfaces nodes use the per-interface `network_helper` setting, which the controller leaves untouched
 - **Rolling reboot** — uses `linode-cli linodes boot` (not `reboot`) since the node is already offline; waits until the node shows `Ready=true` before touching the next node
 
-> The chart **does not create** the VLAN itself. Create the VLAN in the Linode Cloud Manager (or via `linode-cli networking vlans create`) and provide its label + CIDR via `values.yaml`.
+> The chart **does not create** the VLAN itself. The VLAN label must already
+> exist in the target region (it is created implicitly by the first Linode
+> interface that uses the label). Provide the label + CIDR via `values.yaml`.
 
 ---
 
@@ -42,7 +45,7 @@ The VLAN already exists in the target region. You will supply:
 
 ```bash
 helm upgrade --install lke-vlan-controller oci://ghcr.io/ram-pi/lke-vlan-controller-enterprise \
-  --version 0.2.3 \
+  --version 0.3.0 \
   --namespace lke-vlan-controller \
   --create-namespace \
   --set vlan.name=<VLAN_LABEL> \
@@ -59,7 +62,7 @@ kubectl create secret generic linode-token \
   --dry-run=client -o yaml | kubectl apply -f -
 
 helm upgrade --install lke-vlan-controller oci://ghcr.io/ram-pi/lke-vlan-controller-enterprise \
-  --version 0.2.3 \
+  --version 0.3.0 \
   --namespace lke-vlan-controller \
   --create-namespace \
   --set vlan.name=<VLAN_LABEL> \
@@ -85,6 +88,7 @@ helm upgrade --install lke-vlan-controller oci://ghcr.io/ram-pi/lke-vlan-control
 | `deployment.resources` | Resource requests/limits for the controller pod | `cpu: 50m / 200m`, `memory: 64Mi / 128Mi` |
 | `deployment.nodeSelector` | Node selector for the controller pod | `{}` |
 | `deployment.tolerations` | Tolerations for the controller pod | `[]` |
+| `controller.attachRetrySeconds` | Cooldown after a failed attach before retrying a node | `300` |
 | `boot.enabled` | Boot each Linode after VLAN attachment | `true` |
 | `boot.waitTimeoutSeconds` | Seconds to wait for the node to return to Ready after boot | `600` |
 | `boot.drain.enabled` | Evict non-DaemonSet pods before shutdown | `true` |
@@ -103,13 +107,15 @@ When `deployment.replicas > 1`, the chart also renders a PodDisruptionBudget wit
 ## How it works
 
 1. **Node inventory** – the controller lists all nodes via the Kubernetes API and finds the matching Linode instance by label.
-2. **Interface detection** – it reads the Linode config and skips nodes that already have a VLAN interface with the configured label.
-3. **Region-wide IP tracking** – it calls `https://api.linode.com/v4beta/networking/vlans`, gathers every `ipam_address` already assigned to that VLAN, and writes them to a temp file.
+2. **Interface detection** – it reads both the Linode configuration profile and `/v4beta/linode/instances/{id}/interfaces`, determines the node's interface model, and skips nodes that already have a VLAN interface with the configured label in that model.
+3. **Region-wide IP tracking** – it calls `https://api.linode.com/v4beta/networking/vlans`, then inspects both configuration-profile and Linode-Interfaces members to gather every `ipam_address` already assigned to that VLAN, and writes them to a temp file.
 4. **Serialised attachment** – for each pending node it:
    - picks the first free IP from the configured CIDR (using `nmap -sL`) and records it in the temp file to avoid intra-loop collisions
+   - builds and validates the payload before taking the node down (on configuration-profile nodes)
    - cordons the node and shuts down the Linode (required on LKE Enterprise while a VPC interface is active)
-    - waits for the Linode to be `offline`, then calls `config-update` with the VLAN interface added while preserving Network Helper behaviour and explicitly ensuring the VPC interface IPv6 is left routable when required.
-   - labels the node `vlan-ip=<IP>_<prefix>` and annotates it `reboot-pending=true`
+   - waits for the Linode to be `offline`, then either calls `config-update` with the VLAN interface added (preserving Network Helper and keeping VPC IPv6 routable when required) or calls `POST /v4beta/linode/instances/{id}/interfaces` with `{"vlan":{"vlan_label":...,"ipam_address":...}}` on v1.35+
+   - restores power and uncordons the node if the attach call fails, so a failed update never leaves a node offline
+   - labels the node `vlan-ip=<IP>_<prefix>`
    - if the controller pod is on the target node, evicts itself first so it reschedules before shutdown
    - boots the Linode and waits until the node reports `Ready=true` before moving to the next node
    - loops every 60 seconds, re-checking until every node has the interface
